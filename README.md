@@ -113,6 +113,8 @@ the failed message does not change the saved draft. If the explanation fails,
 the score and flight comparisons remain visible. A provider failure shows an
 error without substituting saved example flights. Duffel test-mode schedules
 and prices are demonstration data, not current bookable quotes.
+The candidate city list and preference profiles still come from versioned local
+data; replacing those would require a separate data source integration.
 
 ## DeepSeek extraction and planning sessions
 
