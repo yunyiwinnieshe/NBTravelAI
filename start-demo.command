@@ -2,17 +2,18 @@
 
 cd "$(dirname "$0")" || exit 1
 
-DEMO_URL="http://127.0.0.1:8000/demo/"
-
-if curl --silent --fail --max-time 2 "$DEMO_URL" > /dev/null; then
-  if curl --silent --fail --max-time 2 "http://127.0.0.1:8000/demo-config" | grep -q '"ready":true'; then
-    open "$DEMO_URL"
-    echo "The Duffel demo is already running at $DEMO_URL"
-    exit 0
+DEMO_PORT=""
+for port in {8000..8009}; do
+  if ! lsof -nP -iTCP:"$port" -sTCP:LISTEN -t > /dev/null 2>&1; then
+    DEMO_PORT="$port"
+    break
   fi
-  echo "Port 8000 is running a server without Duffel demo mode. Stop it and try again."
+done
+if [[ -z "$DEMO_PORT" ]]; then
+  echo "No free demo port was found between 8000 and 8009."
   exit 1
 fi
+DEMO_URL="http://127.0.0.1:$DEMO_PORT/demo/"
 
 if [[ -z "${DUFFEL_ACCESS_TOKEN:-}" ]]; then
   read -rs "DUFFEL_ACCESS_TOKEN?Duffel test token (hidden): "
@@ -38,7 +39,7 @@ export ORIGIN_LOCATION_DB_PATH="$PWD/instance/locations.sqlite3"
 export EXTRACTION_PROVIDER=deepseek
 
 echo "Starting Waypoint at $DEMO_URL"
-.venv/bin/python -m uvicorn travel_ai.main:app --host 127.0.0.1 --port 8000 &
+.venv/bin/python -m uvicorn travel_ai.main:app --host 127.0.0.1 --port "$DEMO_PORT" &
 server_pid=$!
 
 for attempt in {1..300}; do

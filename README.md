@@ -100,7 +100,8 @@ python -m pytest
 
 Install the dependencies above, then run `./start-demo.command` in a terminal.
 It prompts privately for a Duffel **test** token and a DeepSeek API key, starts
-the local server, and opens `http://127.0.0.1:8000/demo/`. You can also export
+the local server, and opens the URL it prints. It uses port 8000 when free and
+otherwise chooses another port through 8009. You can also export
 `DUFFEL_ACCESS_TOKEN` and `DEEPSEEK_API_KEY` before running it. The script
 sets Duffel flight search and location lookup plus DeepSeek extraction; it does
 not save either key. Keep the terminal open while using the demo.
