@@ -2,17 +2,22 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from travel_ai.main import create_app
+from travel_ai.providers.fixtures import FixtureFlightOfferProvider
 from travel_ai.routers.trip_sessions import get_trip_session_service
 from travel_ai.schemas.preference_extraction import PreferenceExtractionResult
 from travel_ai.schemas.sessions import TripRequestDraft
 from travel_ai.services.preference_extraction import FixturePreferenceExtractor
-from travel_ai.services.recommendation_service import RecommendationService
+from travel_ai.services.recommendation_service import (
+    RecommendationProviderError,
+    RecommendationService,
+)
 from travel_ai.services.trip_session_service import (
     TripSessionNotReadyError,
     TripSessionService,
@@ -285,3 +290,35 @@ def test_recommendation_failure_does_not_become_no_match_or_cached(workflow):
         service.confirm_session(sid)
     assert service._sessions[sid].state == "review"
     assert service._sessions[sid].confirmed_result is None
+
+
+def test_late_recommendation_cannot_be_saved_after_timeout(workflow):
+    service, sid, _, _ = workflow
+    service.add_message(sid, "complete")
+    started, release = Event(), Event()
+
+    class SlowProvider(FixtureFlightOfferProvider):
+        calls = 0
+
+        def search(self, query):
+            self.calls += 1
+            if self.calls == 1:
+                started.set()
+                release.wait(2)
+            return super().search(query)
+
+    recommendation = RecommendationService(
+        flight_provider=SlowProvider(), total_timeout_seconds=0.05
+    )
+    service.recommendation_service = recommendation
+    try:
+        with pytest.raises(RecommendationProviderError, match="timed out"):
+            service.confirm_session(sid)
+        assert started.is_set()
+        assert service._sessions[sid].state == "review"
+        assert service._sessions[sid].confirmed_result is None
+        release.set()
+        recommendation.total_timeout_seconds = 1
+        assert service.confirm_session(sid).state == "results"
+    finally:
+        release.set()

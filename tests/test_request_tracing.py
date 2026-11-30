@@ -1,6 +1,8 @@
 """Request traces connect stages without retaining traveler input or secrets."""
 
 import json
+from threading import Event
+from time import monotonic
 
 from fastapi.testclient import TestClient
 
@@ -133,12 +135,16 @@ def test_provider_error_retains_trace_id_without_error_details(monkeypatch) -> N
     _enable_dashboard(monkeypatch)
 
     class FailingProvider(FixtureFlightOfferProvider):
+        calls = 0
+
         def search(self, query: FlightSearchQuery):
+            self.calls += 1
             raise RuntimeError("private provider diagnostic")
 
+    provider = FailingProvider()
     app = create_app()
     app.dependency_overrides[get_recommendation_service] = lambda: (
-        RecommendationService(flight_provider=FailingProvider())
+        RecommendationService(flight_provider=provider)
     )
     with TestClient(app, headers=_AUTH_HEADERS) as client:
         response = client.post("/recommendations", json=_trip())
@@ -151,14 +157,18 @@ def test_provider_error_retains_trace_id_without_error_details(monkeypatch) -> N
             for s in trace["stages"]
         )
         assert trace["stages"][-1]["http_status"] == 503
+        assert provider.calls == 1
         assert "private provider diagnostic" not in json.dumps(trace)
         assert "private provider diagnostic" not in response.text
 
 
 def test_explanation_failure_keeps_scores_and_records_error(monkeypatch) -> None:
     _enable_dashboard(monkeypatch)
+    calls = 0
 
     def fail_explanation(_explainer, _evidence):
+        nonlocal calls
+        calls += 1
         raise RuntimeError("private explanation diagnostic")
 
     monkeypatch.setattr(
@@ -172,6 +182,7 @@ def test_explanation_failure_keeps_scores_and_records_error(monkeypatch) -> None
         assert response.json()["status"] == "success"
         assert response.json()["recommendations"]
         assert response.json()["explanations"] is None
+        assert calls == 1
         trace = client.get(
             f"/observability/traces/{response.headers['X-Trace-ID']}"
         ).json()
@@ -182,6 +193,83 @@ def test_explanation_failure_keeps_scores_and_records_error(monkeypatch) -> None
             for stage in trace["stages"]
         )
         assert "private explanation diagnostic" not in json.dumps(trace)
+
+
+def test_missing_flight_data_returns_guidance_and_trace(monkeypatch) -> None:
+    _enable_dashboard(monkeypatch)
+
+    class NoOffersProvider(FixtureFlightOfferProvider):
+        def search(self, query: FlightSearchQuery):
+            return []
+
+    app = create_app()
+    app.dependency_overrides[get_recommendation_service] = lambda: (
+        RecommendationService(flight_provider=NoOffersProvider())
+    )
+    with TestClient(app, headers=_AUTH_HEADERS) as client:
+        response = client.post("/recommendations", json=_trip())
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "no_match"
+        assert body["recommendations"] == []
+        assert body["explanations"]["no_match"]["guidance"]
+        trace = client.get(
+            f"/observability/traces/{response.headers['X-Trace-ID']}"
+        ).json()
+        assert any(
+            event["stage"] == "ranking" and event["result_count"] == 0
+            for event in trace["stages"]
+        )
+        assert any(
+            event["stage"] == "response_validation"
+            and event["response_status"] == "no_match"
+            for event in trace["stages"]
+        )
+
+
+def test_slow_provider_hits_request_deadline_without_late_fallback(monkeypatch) -> None:
+    _enable_dashboard(monkeypatch)
+    started, release = Event(), Event()
+
+    class SlowProvider(FixtureFlightOfferProvider):
+        calls = 0
+
+        def search(self, query: FlightSearchQuery):
+            self.calls += 1
+            if self.calls == 1:
+                started.set()
+                release.wait(2)
+            return super().search(query)
+
+    provider = SlowProvider()
+    app = create_app()
+    app.dependency_overrides[get_recommendation_service] = lambda: (
+        RecommendationService(flight_provider=provider, total_timeout_seconds=0.05)
+    )
+    try:
+        with TestClient(app, headers=_AUTH_HEADERS) as client:
+            start = monotonic()
+            response = client.post("/recommendations", json=_trip())
+            assert response.status_code == 503
+            assert monotonic() - start < 1
+            assert started.is_set()
+            assert provider.calls == 1
+            assert "recommendations" not in response.json()
+            trace = client.get(
+                f"/observability/traces/{response.headers['X-Trace-ID']}"
+            ).json()
+            assert any(
+                event["stage"] == "recommendation_deadline"
+                and event["status"] == "error"
+                for event in trace["stages"]
+            )
+            assert trace["stages"][-1]["http_status"] == 503
+            release.set()
+            retry = client.post("/recommendations", json=_trip())
+            assert retry.status_code == 200
+            assert retry.json()["recommendations"]
+    finally:
+        release.set()
 
 
 def test_trace_lookup_is_disabled_by_default(monkeypatch) -> None:

@@ -84,7 +84,7 @@ const recent=await(await fetch('/observability/traces')).json();
 const traceRows=document.getElementById('traces');traceRows.replaceChildren();
 for(const trace of recent.traces.slice(0,20)){
 const tr=document.createElement('tr');
-const last=trace.stages.at(-1);
+const last=trace.stages.filter(s=>s.stage==='response').at(-1)??trace.stages.at(-1);
 const values=[trace.at,trace.trace_id,
 trace.stages.map(s=>s.stage).join(' → '),
 last?.http_status??last?.status??'–'];

@@ -183,8 +183,12 @@ def test_live_factory_complete_correct_confirm_and_no_match(live_api):
         ("path", 502, 1),
     ],
 )
-def test_provider_failures_preserve_entire_session(live_api, failure, status, attempts):
+def test_provider_failures_preserve_entire_session(
+    live_api, monkeypatch, caplog, failure, status, attempts
+):
     client, service, script, calls = live_api
+    monkeypatch.setenv("ENABLE_LOCAL_AI_DASHBOARD", "1")
+    monkeypatch.setenv("LOCAL_AI_DASHBOARD_PASSWORD", "test-password")
     sid = start_complete(live_api)["session_id"]
     client.post(f"/trip-sessions/{sid}/messages", json={"action": "confirm"})
     before = snapshot(service, sid)
@@ -205,11 +209,52 @@ def test_provider_failures_preserve_entire_session(live_api, failure, status, at
         return httpx.Response(200, json={"choices": []})
 
     script["handler"] = fail
-    response = client.post(f"/trip-sessions/{sid}/messages", json={"message": "800"})
+    private_message = "Budget 800 for Private Person private@example.invalid"
+    response = client.post(
+        f"/trip-sessions/{sid}/messages", json={"message": private_message}
+    )
     assert response.status_code == status
     assert "secret" not in response.text
     assert snapshot(service, sid) == before
     assert len(calls) - count == attempts
+    trace = client.get(
+        f"/observability/traces/{response.headers['X-Trace-ID']}",
+        auth=("local", "test-password"),
+    ).json()
+    assert [
+        event["retry_attempt"]
+        for event in trace["stages"]
+        if event["stage"] == "extraction_attempt"
+    ] == list(range(1, attempts + 1))
+    assert (
+        len(
+            [
+                event
+                for event in trace["stages"]
+                if event["stage"] == "extraction_provider"
+            ]
+        )
+        == attempts
+    )
+    assert trace["stages"][-1]["http_status"] == status
+    calls_view = client.get(
+        "/observability/ai-calls", auth=("local", "test-password")
+    ).json()
+    observed = json.dumps(
+        {
+            "trace": trace,
+            "calls": calls_view,
+            "logs": [record.__dict__ for record in caplog.records],
+        },
+        default=str,
+    )
+    for private_value in (
+        "Private Person",
+        "private@example.invalid",
+        "secret details",
+        "test-key",
+    ):
+        assert private_value not in observed
 
 
 def test_failed_extraction_can_continue_with_structured_draft(live_api):
