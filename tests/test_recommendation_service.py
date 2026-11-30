@@ -2,9 +2,11 @@
 
 from datetime import UTC, datetime
 from decimal import Decimal
+from threading import Event, Lock
 
 import pytest
 
+import travel_ai.services.recommendation_service as recommendation_module
 from travel_ai.providers.fixtures import FixtureFlightOfferProvider
 from travel_ai.schemas.generated_explanations import ExplainedRecommendationResponse
 from travel_ai.schemas.trip import TripRequest
@@ -95,6 +97,45 @@ def test_workflow_returns_no_match(change: str) -> None:
     assert response.recommendations == []
     assert response.metadata.eligible_destination_count == 0
     assert response.exclusions
+
+
+def test_timed_out_searches_cannot_queue_unbounded_workers() -> None:
+    release, all_started = Event(), Event()
+
+    class BlockingProvider(FixtureFlightOfferProvider):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+            self.lock = Lock()
+
+        def search(self, query):
+            with self.lock:
+                self.calls += 1
+                if self.calls == 4:
+                    all_started.set()
+            release.wait(2)
+            return super().search(query)
+
+    service = RecommendationService(
+        flight_provider=BlockingProvider(), total_timeout_seconds=0.05
+    )
+    try:
+        for _ in range(4):
+            with pytest.raises(RecommendationProviderError, match="timed out"):
+                service.get_recommendations(request())
+        assert all_started.wait(1)
+        with pytest.raises(RecommendationProviderError, match="busy"):
+            service.get_recommendations(request())
+    finally:
+        release.set()
+        acquired = 0
+        try:
+            for _ in range(4):
+                assert recommendation_module._slots.acquire(timeout=1)
+                acquired += 1
+        finally:
+            for _ in range(acquired):
+                recommendation_module._slots.release()
 
 
 @pytest.mark.parametrize("no_match", [False, True])

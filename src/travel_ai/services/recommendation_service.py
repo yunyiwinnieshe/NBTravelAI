@@ -1,9 +1,14 @@
 """Coordinate fixture-backed, deterministic recommendations for two travelers."""
 
 import logging
+import math
 import os
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextvars import copy_context
 from datetime import UTC, datetime
+from threading import BoundedSemaphore
+from time import perf_counter
 
 from travel_ai.providers.base import FlightOfferProvider, OriginAirportProvider
 from travel_ai.providers.duffel import DuffelFlightOfferProvider
@@ -29,7 +34,7 @@ from travel_ai.schemas.recommendations import (
     TravelerOfferReference,
 )
 from travel_ai.schemas.trip import TripRequest
-from travel_ai.services.ai_tracing import stage
+from travel_ai.services.ai_tracing import record_stage, stage
 from travel_ai.services.constraint_engine import evaluate_traveler_city_offers
 from travel_ai.services.destination_ranking import rank_destinations
 from travel_ai.services.explanation_evidence import build_explanation_evidence
@@ -48,6 +53,8 @@ from travel_ai.services.live_origin_resolution import OriginResolutionError
 from travel_ai.services.preference_features import calculate_city_preference_features
 
 logger = logging.getLogger(__name__)
+_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="recommendation")
+_slots = BoundedSemaphore(4)
 
 
 class UnsupportedOriginError(ValueError):
@@ -126,7 +133,11 @@ class RecommendationService:
         *,
         allow_example_flights: bool | None = None,
         explainer: GroundedRecommendationExplainer | None = None,
+        total_timeout_seconds: float = 30.0,
     ) -> None:
+        if not math.isfinite(total_timeout_seconds) or total_timeout_seconds <= 0:
+            raise ValueError("recommendation timeout must be positive and finite")
+        self.total_timeout_seconds = total_timeout_seconds
         self.flight_provider = flight_provider or FixtureFlightOfferProvider()
         self.allow_example_flights = (
             os.getenv("ALLOW_EXAMPLE_FLIGHT_RESULTS") == "1"
@@ -162,6 +173,46 @@ class RecommendationService:
     ) -> ExplainedRecommendationResponse:
         """Return up to three eligible cities or an explained no-match result."""
         self.ensure_available()
+        if not _slots.acquire(blocking=False):
+            raise RecommendationProviderError("Recommendation search is busy")
+        started = perf_counter()
+        deadline = started + self.total_timeout_seconds
+        try:
+            future = _workers.submit(
+                copy_context().run,
+                self._run_recommendations,
+                trip_request.model_copy(deep=True),
+                deadline,
+            )
+        except Exception:
+            _slots.release()
+            raise
+        try:
+            return future.result(timeout=max(0, deadline - perf_counter()))
+        except TimeoutError:
+            record_stage(
+                "recommendation_deadline", started, "error", error_type="TimeoutError"
+            )
+            raise RecommendationProviderError(
+                "Recommendation search timed out"
+            ) from None
+
+    def _run_recommendations(
+        self, trip_request: TripRequest, deadline: float
+    ) -> ExplainedRecommendationResponse:
+        try:
+            return self._build_recommendations(trip_request, deadline)
+        finally:
+            _slots.release()
+
+    @staticmethod
+    def _check_deadline(deadline: float) -> None:
+        if perf_counter() >= deadline:
+            raise RecommendationProviderError("Recommendation search timed out")
+
+    def _build_recommendations(
+        self, trip_request: TripRequest, deadline: float
+    ) -> ExplainedRecommendationResponse:
         data_mode = (
             "duffel_test"
             if isinstance(self.flight_provider, DuffelFlightOfferProvider)
@@ -174,6 +225,7 @@ class RecommendationService:
         origins = {}
         for traveler in travelers:
             try:
+                self._check_deadline(deadline)
                 with stage(
                     "provider",
                     provider=type(self.origin_provider).__name__,
@@ -182,6 +234,7 @@ class RecommendationService:
                     origins[traveler.traveler_id] = self.origin_provider.resolve(
                         traveler.origin_id
                     ).airport_codes
+                    self._check_deadline(deadline)
             except FixtureDataError as error:
                 raise UnsupportedOriginError(
                     "This demo supports Boston or New York departure locations."
@@ -223,12 +276,14 @@ class RecommendationService:
                     return_date=trip_request.end_date,
                 )
                 try:
+                    self._check_deadline(deadline)
                     with stage(
                         "provider",
                         provider=type(self.flight_provider).__name__,
                         version=getattr(self.flight_provider, "source_version", None),
                     ):
                         offers = self.flight_provider.search(query)
+                        self._check_deadline(deadline)
                         if not isinstance(offers, list) or any(
                             not isinstance(offer, FlightOffer)
                             or offer.is_fixture
@@ -404,6 +459,7 @@ class RecommendationService:
             explanations = None
         if response_status == "no_match" and explanations is None:
             response.guidance = NO_MATCH_GUIDANCE
+        self._check_deadline(deadline)
         return ExplainedRecommendationResponse(
             **response.model_dump(),
             explanations=explanations,
