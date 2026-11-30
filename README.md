@@ -12,7 +12,7 @@ itinerary for a destination the travelers select.
 ## At a glance
 
 - **Live model evaluation:** [30/30 cases and 78/78 steps passed](evals/session_runs/live/live-control-guard-v3/summary.md) in a saved DeepSeek run. The [offline suite](evals/session_runs/offline/runner-offline-v4/summary.md) also passed 78/78 steps with mocked responses.
-- **Try it:** Run the [local API](#run-the-api-locally) and open its interactive `/docs` page. A public demo URL is not currently configured.
+- **Try it:** Run the [local browser demo](#run-the-browser-demo) or open the API's interactive `/docs` page. A public demo URL is not currently configured.
 - **Architecture:** Natural language → validated preferences → fixture or provider flight data → deterministic constraints and ranking → explainable recommendations. The v2 prototype adds activity retrieval → itinerary draft → deterministic verifier → bounded revision loop.
 
 The v2 **agent loop** is implemented as a provider-neutral draft/revise callback in `run_itinerary_agent_loop`; a live itinerary model and current activity provider are not yet connected. The current catalog is illustrative fixture data, including opening-day assumptions.
@@ -95,6 +95,24 @@ python -m ruff format --check .
 python -m ruff check .
 python -m pytest
 ```
+
+## Run the browser demo
+
+Install the dependencies above, then run `./start-demo.command` in a terminal.
+It prompts privately for a Duffel **test** token and a DeepSeek API key, starts
+the local server, and opens `http://127.0.0.1:8000/demo/`. You can also export
+`DUFFEL_ACCESS_TOKEN` and `DEEPSEEK_API_KEY` before running it. The script
+sets Duffel flight search and location lookup plus DeepSeek extraction; it does
+not save either key. Keep the terminal open while using the demo.
+
+The browser uses `POST /trip-sessions` for chat or a new form session, `PUT
+/trip-sessions/{session_id}/draft` for form edits, and a separate `confirm`
+action for the recommendation search. It displays the resulting ranked cities,
+scores, and grounded explanations. If extraction fails, switch to the form;
+the failed message does not change the saved draft. If the explanation fails,
+the score and flight comparisons remain visible. A provider failure shows an
+error without substituting saved example flights. Duffel test-mode schedules
+and prices are demonstration data, not current bookable quotes.
 
 ## DeepSeek extraction and planning sessions
 

@@ -1,12 +1,15 @@
 """FastAPI application entry point."""
 
+import os
 import sqlite3
 from contextlib import asynccontextmanager
+from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 
 from travel_ai.clients.duffel import DuffelConfigurationError, DuffelError
 from travel_ai.routers import (
@@ -179,6 +182,25 @@ def create_app() -> FastAPI:
     app.include_router(trip_sessions.router)
     app.include_router(activities.router)
     app.include_router(observability.router)
+
+    @app.get("/demo-config", tags=["demo"])
+    def demo_config() -> dict[str, bool]:
+        """Expose only whether the real demo services are configured."""
+        return {
+            "ready": (
+                os.getenv("FLIGHT_PROVIDER", "fixture").strip().lower() == "duffel"
+                and os.getenv("ORIGIN_RESOLUTION_PROVIDER", "fixture").strip().lower()
+                == "duffel"
+            ),
+            "chat_enabled": os.getenv("EXTRACTION_PROVIDER", "fixture").strip().lower()
+            == "deepseek",
+        }
+
+    app.mount(
+        "/demo",
+        StaticFiles(directory=Path(__file__).parent / "web", html=True),
+        name="demo",
+    )
 
     return app
 
