@@ -41,7 +41,7 @@ echo "Starting Waypoint at $DEMO_URL"
 .venv/bin/python -m uvicorn travel_ai.main:app --host 127.0.0.1 --port 8000 &
 server_pid=$!
 
-for attempt in {1..50}; do
+for attempt in {1..300}; do
   if curl --silent --fail --max-time 1 "$DEMO_URL" > /dev/null; then
     open "$DEMO_URL"
     echo "Keep this Terminal window open while using the demo."
