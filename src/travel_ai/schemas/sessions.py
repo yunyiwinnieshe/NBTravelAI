@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from travel_ai.schemas.generated_explanations import RecommendationExplanationSet
 from travel_ai.schemas.recommendations import (
     DestinationRecommendation,
     RecommendationMetadata,
@@ -118,6 +119,7 @@ class ConversationTurnResponse(BaseModel):
     session_id: str
     state: ConversationState
     assistant_message: str
+    source_notice: str
     trip_request_draft: TripRequestDraft | None = None
     missing_fields: list[str] = Field(default_factory=list)
     pending_questions: list[PendingQuestion] = Field(default_factory=list)
@@ -125,6 +127,7 @@ class ConversationTurnResponse(BaseModel):
     deferred_requests: list[str] = Field(default_factory=list)
     recommendations: list[DestinationRecommendation] = Field(default_factory=list)
     recommendation_metadata: RecommendationMetadata | None = None
+    explanations: RecommendationExplanationSet | None = None
 
     @model_validator(mode="after")
     def validate_recommendation_metadata(self) -> "ConversationTurnResponse":

@@ -200,6 +200,17 @@ API errors contain safe text and a machine-readable code in `detail`:
 - HTTP 503, `extraction_configuration`: operator intervention required.
 
 Provider response bodies and credentials are not exposed in these errors.
+For an existing session, these failures leave the saved draft untouched. The
+client can submit a complete structured draft to
+`PUT /trip-sessions/{session_id}/draft` using the assigned traveler IDs. The
+server validates dates and constraints and resolves origin IDs rather than
+trusting submitted IDs. Invalid form input returns 422 without changing the
+saved draft. If the first message failed, start a session with an
+empty request body first. Sessions require either
+`ALLOW_EXAMPLE_FLIGHT_RESULTS=1` for saved examples or `FLIGHT_PROVIDER=duffel`
+for Duffel test-mode flight searches. The session response's `source_notice`
+identifies the extraction, origin lookup, and flight data source in plain
+language. There is no automatic switch to example data when a provider fails.
 
 ## Tests and recorded evidence
 

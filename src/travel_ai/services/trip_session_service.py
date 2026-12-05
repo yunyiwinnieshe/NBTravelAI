@@ -4,11 +4,12 @@ import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from threading import RLock
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import uuid4
 
 from pydantic import ValidationError
 
+from travel_ai.providers.duffel import DuffelFlightOfferProvider
 from travel_ai.schemas.preference_extraction import (
     PreferenceExtractionResult,
 )
@@ -22,7 +23,11 @@ from travel_ai.schemas.sessions import (
     UnsupportedRequestNotice,
 )
 from travel_ai.schemas.trip import TravelerRequest, TripRequest
-from travel_ai.services.live_origin_resolution import OriginResolutionError
+from travel_ai.services.ai_tracing import record_event, stage
+from travel_ai.services.live_origin_resolution import (
+    DuffelOriginResolver,
+    OriginResolutionError,
+)
 from travel_ai.services.planning_session_repository import (
     InMemoryPlanningSessionRepository,
     PlanningSessionRecord,
@@ -30,6 +35,7 @@ from travel_ai.services.planning_session_repository import (
 )
 from travel_ai.services.preference_extraction import PreferenceExtractor
 from travel_ai.services.recommendation_service import (
+    NO_MATCH_GUIDANCE,
     RecommendationService,
     UnsupportedOriginError,
 )
@@ -92,7 +98,7 @@ class FixtureOriginResolver:
             return self._ORIGIN_IDS_BY_NAME[normalized_origin]
         except KeyError as error:
             raise FixtureOriginResolutionError(
-                f"'{origin}' is not a supported fixture origin"
+                f"'{origin}' is not a supported departure location in this demo"
             ) from error
 
 
@@ -105,6 +111,8 @@ class TripSessionService:
         recommendation_service: RecommendationService,
         origin_resolver: OriginResolver | None = None,
         repository: PlanningSessionRepository | None = None,
+        *,
+        extraction_source: Literal["fixture", "deepseek"] = "fixture",
     ) -> None:
         self.extractor = extractor
         self.recommendation_service = recommendation_service
@@ -116,6 +124,26 @@ class TripSessionService:
         )
         self._session_locks: dict[str, RLock] = {}
         self._session_locks_guard = RLock()
+        self.origin_source = (
+            "duffel"
+            if isinstance(self.origin_resolver, DuffelOriginResolver)
+            else "fixture"
+        )
+        extraction_label = "DeepSeek" if extraction_source == "deepseek" else "demo"
+        origin_label = "Duffel Places" if self.origin_source == "duffel" else "demo"
+        flight_notice = (
+            "Duffel test-mode flight schedules and prices are test data, "
+            "not current bookable quotes."
+            if isinstance(
+                self.recommendation_service.flight_provider, DuffelFlightOfferProvider
+            )
+            else "Demo only: flight schedules and prices are examples, not live quotes."
+        )
+        self.source_notice = (
+            f"{flight_notice} "
+            f"Trip messages: {extraction_label}. Locations: {origin_label}. "
+            "If an external service fails, no example result is substituted."
+        )
 
     def close(self) -> None:
         self.extractor.close()
@@ -130,6 +158,7 @@ class TripSessionService:
 
     def create_session(self, initial_message: str | None) -> ConversationTurnResponse:
         """Create a session and optionally process its first fixture message."""
+        self.recommendation_service.ensure_available()
         session_id = str(uuid4())
         session = PlanningSessionRecord(
             session_id=session_id,
@@ -197,12 +226,14 @@ class TripSessionService:
             pending_questions=self._pending_questions(session),
             unsupported_requests=list(session.unsupported.values()),
         )
-        result = self.extractor.extract(
-            message,
-            session.draft.model_copy(deep=True),
-            context=context.model_copy(deep=True),
-        )
-        self._apply_extraction(candidate, result)
+        with stage("extraction", provider=type(self.extractor).__name__):
+            result = self.extractor.extract(
+                message,
+                session.draft.model_copy(deep=True),
+                context=context.model_copy(deep=True),
+            )
+        with stage("session_draft_validation", validation="passed"):
+            self._apply_extraction(candidate, result)
         for path, question in candidate.issues.items():
             if path not in session.issues or question != session.issues[path]:
                 candidate.question_context[path] = message
@@ -211,14 +242,17 @@ class TripSessionService:
             for path, source in candidate.question_context.items()
             if path in candidate.missing_fields
         }
-        for acknowledgment in result.acknowledged_unsupported:
-            if (
-                acknowledgment.evidence not in message
-                or acknowledgment.request_id not in session.unsupported
-            ):
-                raise ValueError("acknowledgment must quote the current message")
-            self._defer_request(candidate, acknowledgment.request_id)
         if result.acknowledged_unsupported:
+            with stage("unsupported_ack_validation", validation="passed"):
+                for acknowledgment in result.acknowledged_unsupported:
+                    if (
+                        acknowledgment.evidence not in message
+                        or acknowledgment.request_id not in session.unsupported
+                    ):
+                        raise ValueError(
+                            "acknowledgment must quote the current message"
+                        )
+                    self._defer_request(candidate, acknowledgment.request_id)
             candidate.confirmed_result = None
             self._refresh_state(candidate)
         candidate = self._validated_copy(candidate)
@@ -227,6 +261,34 @@ class TripSessionService:
         else:
             response = self._response(session_id, candidate)
         return candidate, response
+
+    def replace_draft(
+        self, session_id: str, draft: TripRequestDraft
+    ) -> ConversationTurnResponse:
+        """Apply a complete structured draft without trusting client origin IDs."""
+        with self._lock_for(session_id):
+            session = self._get_session(session_id)
+            previous = session.draft.model_copy(deep=True)
+            if [t.traveler_id for t in draft.travelers] != [
+                t.traveler_id for t in previous.travelers
+            ]:
+                raise ValueError("draft must preserve the two assigned traveler IDs")
+            candidate = self._validated_copy(session)
+            candidate.draft = draft.model_copy(deep=True)
+            for traveler in candidate.draft.travelers:
+                traveler.origin_id = None
+            candidate.issues = {}
+            candidate.question_context = {}
+            candidate.confirmed_result = None
+            with stage("session_draft_validation", validation="passed"):
+                self._validate_updates(candidate, previous)
+                if candidate.issues:
+                    raise ValueError(next(iter(candidate.issues.values())))
+                self._refresh_state(candidate)
+            candidate = self._validated_copy(candidate)
+            if candidate != session:
+                self.repository.save(candidate)
+            return self._response(session_id, candidate)
 
     @staticmethod
     def _validated_copy(session: PlanningSessionRecord) -> PlanningSessionRecord:
@@ -282,6 +344,7 @@ class TripSessionService:
         with self._lock_for(session_id):
             session = self._get_session(session_id)
             if session.confirmed_result is not None:
+                record_event("recommendation_cache", cache="hit")
                 return session.confirmed_result.model_copy(deep=True)
             candidate = self._validated_copy(session)
             response = self._confirm_session(session_id, candidate)
@@ -294,6 +357,7 @@ class TripSessionService:
     ) -> ConversationTurnResponse:
         """Serialize confirmation with edits and duplicate confirmations."""
         if session.confirmed_result is not None:
+            record_event("recommendation_cache", cache="hit")
             return session.confirmed_result.model_copy(deep=True)
         self._refresh_state(session)
         if session.state != ConversationState.REVIEW:
@@ -301,6 +365,7 @@ class TripSessionService:
                 "complete the trip details before confirming this session"
             )
         trip_request = self._build_trip_request(session.draft)
+        record_event("recommendation_cache", cache="miss")
         try:
             response = self.recommendation_service.get_recommendations(trip_request)
         except UnsupportedOriginError:
@@ -309,10 +374,17 @@ class TripSessionService:
             session.confirmed_result = ConversationTurnResponse(
                 session_id=session_id,
                 state=session.state,
+                source_notice=self.source_notice,
                 assistant_message=(
                     "The departure location was resolved, but the configured "
                     "flight provider has no coverage for it. No flight "
                     "recommendations are available in this mode."
+                    + (
+                        " Try Boston or New York for example flight results."
+                        if self.origin_source == "fixture"
+                        else " No example prices were substituted. Use a flight "
+                        "source that covers this resolved location."
+                    )
                 ),
                 trip_request_draft=session.draft.model_copy(deep=True),
                 deferred_requests=list(session.deferred),
@@ -327,16 +399,20 @@ class TripSessionService:
         session.confirmed_result = ConversationTurnResponse(
             session_id=session_id,
             state=session.state,
+            source_notice=self.source_notice,
             assistant_message=(
                 f"Found {len(response.recommendations)} destination recommendations."
                 if session.state == ConversationState.RESULTS
-                else "No fixture destination meets both travelers' "
-                "current constraints. "
-                "Adjust a budget, travel-time limit, date, or origin and try again."
+                else (
+                    response.explanations.no_match.guidance[0]
+                    if response.explanations and response.explanations.no_match
+                    else response.guidance or NO_MATCH_GUIDANCE
+                )
             ),
             trip_request_draft=session.draft.model_copy(deep=True),
             recommendations=response.recommendations,
             recommendation_metadata=response.metadata.model_copy(deep=True),
+            explanations=response.explanations,
             deferred_requests=list(session.deferred),
         )
         return session.confirmed_result.model_copy(deep=True)
@@ -483,17 +559,22 @@ class TripSessionService:
                 traveler.origin_id = old.origin_id
                 continue
             try:
-                traveler.origin_id = (
-                    self.origin_resolver.resolve(traveler.origin)
-                    if traveler.origin
-                    else None
-                )
+                if traveler.origin:
+                    with stage(
+                        "origin_resolution",
+                        provider=type(self.origin_resolver).__name__,
+                    ):
+                        traveler.origin_id = self.origin_resolver.resolve(
+                            traveler.origin
+                        )
+                else:
+                    traveler.origin_id = None
             except OriginResolutionError as error:
                 session.issues[f"travelers.{traveler.traveler_id}.origin"] = (
                     str(error)
                     if not isinstance(error, FixtureOriginResolutionError)
                     else f"Which place does {traveler.display_label} mean? "
-                    "Fixture mode supports Boston or New York."
+                    "This demo supports Boston or New York."
                 )
                 traveler.origin, traveler.origin_id = old.origin, old.origin_id
         origins = [t.origin_id for t in draft.travelers]
@@ -605,6 +686,7 @@ class TripSessionService:
             session_id=session_id,
             state=session.state,
             assistant_message=assistant_message,
+            source_notice=self.source_notice,
             trip_request_draft=session.draft.model_copy(deep=True),
             missing_fields=session.missing_fields,
             pending_questions=self._pending_questions(session),

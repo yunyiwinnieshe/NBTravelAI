@@ -2,13 +2,18 @@
 
 from datetime import UTC, datetime
 from decimal import Decimal
+from threading import Event, Lock
 
 import pytest
 
+import travel_ai.services.recommendation_service as recommendation_module
 from travel_ai.providers.fixtures import FixtureFlightOfferProvider
-from travel_ai.schemas.recommendations import RecommendationResponse
+from travel_ai.schemas.generated_explanations import ExplainedRecommendationResponse
 from travel_ai.schemas.trip import TripRequest
-from travel_ai.services.recommendation_service import RecommendationService
+from travel_ai.services.recommendation_service import (
+    RecommendationProviderError,
+    RecommendationService,
+)
 
 
 def request() -> TripRequest:
@@ -41,7 +46,7 @@ def test_workflow_returns_valid_deterministic_ranked_response() -> None:
     response = service.get_recommendations(request())
     assert response == service.get_recommendations(request())
     assert (
-        RecommendationResponse.model_validate_json(response.model_dump_json())
+        ExplainedRecommendationResponse.model_validate_json(response.model_dump_json())
         == response
     )
     assert response.status == "success"
@@ -60,6 +65,10 @@ def test_workflow_returns_valid_deterministic_ranked_response() -> None:
     assert {
         e.traveler_id for e in response.exclusions if e.destination_id == "denver_co"
     } == {"alice", "bob"}
+    assert response.explanations is not None
+    assert [item.destination_id for item in response.explanations.destinations] == [
+        result.destination.destination_id for result in response.recommendations
+    ]
     for result in response.recommendations:
         assert {g.traveler_id for g in result.flight_options_by_traveler} == {
             "alice",
@@ -88,6 +97,70 @@ def test_workflow_returns_no_match(change: str) -> None:
     assert response.recommendations == []
     assert response.metadata.eligible_destination_count == 0
     assert response.exclusions
+
+
+def test_timed_out_searches_cannot_queue_unbounded_workers() -> None:
+    release, all_started = Event(), Event()
+
+    class BlockingProvider(FixtureFlightOfferProvider):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+            self.lock = Lock()
+
+        def search(self, query):
+            with self.lock:
+                self.calls += 1
+                if self.calls == 4:
+                    all_started.set()
+            release.wait(2)
+            return super().search(query)
+
+    service = RecommendationService(
+        flight_provider=BlockingProvider(), total_timeout_seconds=0.05
+    )
+    try:
+        for _ in range(4):
+            with pytest.raises(RecommendationProviderError, match="timed out"):
+                service.get_recommendations(request())
+        assert all_started.wait(1)
+        with pytest.raises(RecommendationProviderError, match="busy"):
+            service.get_recommendations(request())
+    finally:
+        release.set()
+        acquired = 0
+        try:
+            for _ in range(4):
+                assert recommendation_module._slots.acquire(timeout=1)
+                acquired += 1
+        finally:
+            for _ in range(acquired):
+                recommendation_module._slots.release()
+
+
+@pytest.mark.parametrize("no_match", [False, True])
+def test_explanation_failure_preserves_ranked_result(
+    monkeypatch: pytest.MonkeyPatch, no_match: bool
+) -> None:
+    service = RecommendationService()
+    trip = request()
+    if no_match:
+        trip.travelers[0].budget_usd = Decimal("1")
+
+    def fail_explanation(_evidence: object) -> None:
+        raise RuntimeError("explanation unavailable")
+
+    monkeypatch.setattr(service.explainer, "explain", fail_explanation)
+    response = service.get_recommendations(trip)
+
+    assert response.status == ("no_match" if no_match else "success")
+    assert bool(response.recommendations) is not no_match
+    assert response.explanations is None
+    assert (response.guidance is not None) is no_match
+    assert (
+        ExplainedRecommendationResponse.model_validate_json(response.model_dump_json())
+        == response
+    )
 
 
 def test_fixture_results_do_not_depend_on_traveler_order_or_previous_request() -> None:
@@ -162,7 +235,7 @@ def test_top_three_limit_preserves_total_eligible_count() -> None:
     )
 
 
-def test_workflow_logs_offer_rejection_details(
+def test_workflow_logs_offer_rejection_reasons_without_traveler_ids(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level("INFO", logger="travel_ai.services.recommendation_service"):
@@ -170,25 +243,22 @@ def test_workflow_logs_offer_rejection_details(
     records = [
         r for r in caplog.records if r.message == "recommendation_offer_rejected"
     ]
-    assert [
-        (r.traveler_id, r.destination_id, r.offer_id, r.reason_codes) for r in records
-    ] == [
-        ("alice", "denver_co", "fixture_a_denver_over_budget", ["budget_exceeded"]),
-        (
-            "bob",
-            "denver_co",
-            "fixture_b_denver_excessive_time",
-            ["max_travel_time_exceeded"],
-        ),
+    assert [(r.destination_id, r.reason_codes) for r in records] == [
+        ("denver_co", ["budget_exceeded"]),
+        ("denver_co", ["max_travel_time_exceeded"]),
     ]
     assert all(
-        not hasattr(r, "trip_request") and not hasattr(r, "offers") for r in records
+        not hasattr(r, "traveler_id")
+        and not hasattr(r, "offer_id")
+        and not hasattr(r, "trip_request")
+        and not hasattr(r, "offers")
+        for r in records
     )
     assert {e.reason_code for e in response.exclusions} == {"no_eligible_flight"}
 
 
 @pytest.mark.parametrize("return_offers", [False, True])
-def test_live_provider_is_rejected_before_search(return_offers: bool) -> None:
+def test_external_provider_does_not_accept_example_offers(return_offers: bool) -> None:
     class LiveProvider(FixtureFlightOfferProvider):
         calls = 0
 
@@ -201,15 +271,17 @@ def test_live_provider_is_rejected_before_search(return_offers: bool) -> None:
             return super().search(query) if return_offers else []
 
     provider = LiveProvider()
-    with pytest.raises(ValueError, match="fixture providers only"):
-        RecommendationService(flight_provider=provider)
-    assert provider.calls == 0
-    # The guard also applies if a caller replaces a previously valid provider.
-    service = RecommendationService()
-    service.flight_provider = provider
-    with pytest.raises(ValueError, match="fixture providers only"):
-        service.get_recommendations(request())
-    assert provider.calls == 0
+    service = RecommendationService(flight_provider=provider)
+    if return_offers:
+        with pytest.raises(
+            RecommendationProviderError, match="temporarily unavailable"
+        ):
+            service.get_recommendations(request())
+    else:
+        response = service.get_recommendations(request())
+        assert response.status == "no_match"
+        assert response.metadata.data_mode == "live"
+    assert provider.calls > 0
 
 
 def test_fixture_provider_cannot_return_live_offers() -> None:
@@ -220,7 +292,7 @@ def test_fixture_provider_cannot_return_live_offers() -> None:
                 for offer in super().search(query)
             ]
 
-    with pytest.raises(ValueError, match="fixture offers only"):
+    with pytest.raises(RecommendationProviderError, match="temporarily unavailable"):
         RecommendationService(
             flight_provider=MisconfiguredProvider()
         ).get_recommendations(request())

@@ -186,8 +186,12 @@ def test_live_factory_complete_correct_confirm_and_no_match(live_api):
         ("path", 502, 1),
     ],
 )
-def test_provider_failures_preserve_entire_session(live_api, failure, status, attempts):
+def test_provider_failures_preserve_entire_session(
+    live_api, monkeypatch, caplog, failure, status, attempts
+):
     client, service, script, calls = live_api
+    monkeypatch.setenv("ENABLE_LOCAL_AI_DASHBOARD", "1")
+    monkeypatch.setenv("LOCAL_AI_DASHBOARD_PASSWORD", "test-password")
     sid = start_complete(live_api)["session_id"]
     client.post(f"/trip-sessions/{sid}/messages", json={"action": "confirm"})
     before = snapshot(service, sid)
@@ -208,11 +212,96 @@ def test_provider_failures_preserve_entire_session(live_api, failure, status, at
         return httpx.Response(200, json={"choices": []})
 
     script["handler"] = fail
-    response = client.post(f"/trip-sessions/{sid}/messages", json={"message": "800"})
+    private_message = "Budget 800 for Private Person private@example.invalid"
+    response = client.post(
+        f"/trip-sessions/{sid}/messages", json={"message": private_message}
+    )
     assert response.status_code == status
     assert "secret" not in response.text
     assert snapshot(service, sid) == before
     assert len(calls) - count == attempts
+    trace = client.get(
+        f"/observability/traces/{response.headers['X-Trace-ID']}",
+        auth=("local", "test-password"),
+    ).json()
+    assert [
+        event["retry_attempt"]
+        for event in trace["stages"]
+        if event["stage"] == "extraction_attempt"
+    ] == list(range(1, attempts + 1))
+    assert (
+        len(
+            [
+                event
+                for event in trace["stages"]
+                if event["stage"] == "extraction_provider"
+            ]
+        )
+        == attempts
+    )
+    assert trace["stages"][-1]["http_status"] == status
+    calls_view = client.get(
+        "/observability/ai-calls", auth=("local", "test-password")
+    ).json()
+    observed = json.dumps(
+        {
+            "trace": trace,
+            "calls": calls_view,
+            "logs": [record.__dict__ for record in caplog.records],
+        },
+        default=str,
+    )
+    for private_value in (
+        "Private Person",
+        "private@example.invalid",
+        "secret details",
+        "test-key",
+    ):
+        assert private_value not in observed
+
+
+def test_failed_extraction_can_continue_with_structured_draft(live_api):
+    client, service, script, _ = live_api
+    first = start_complete(live_api)
+    sid = first["session_id"]
+    before = snapshot(service, sid)
+    script["handler"] = lambda request, context: httpx.Response(503)
+    failed = client.post(
+        f"/trip-sessions/{sid}/messages", json={"message": "Change my budget"}
+    )
+    assert failed.status_code == 503
+    assert "enter your trip details directly" in failed.text
+    assert snapshot(service, sid) == before
+
+    draft = first["trip_request_draft"]
+    draft["travelers"][0]["traveler_id"] = "other"
+    rejected = client.put(f"/trip-sessions/{sid}/draft", json=draft)
+    assert rejected.status_code == 422
+    assert snapshot(service, sid) == before
+
+    draft["travelers"][0]["traveler_id"] = "traveler_a"
+    draft["travelers"][0]["origin"] = "Atlantis"
+    rejected_origin = client.put(f"/trip-sessions/{sid}/draft", json=draft)
+    assert rejected_origin.status_code == 422
+    assert snapshot(service, sid) == before
+
+    draft["travelers"][0]["origin"] = "Boston"
+    draft["travelers"][0]["budget_usd"] = 700
+    draft["travelers"][0]["origin_id"] = "new_york_ny"
+    updated = client.put(f"/trip-sessions/{sid}/draft", json=draft)
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["state"] == "review"
+    assert body["trip_request_draft"]["travelers"][0]["budget_usd"] == 700
+    assert body["trip_request_draft"]["travelers"][0]["origin_id"] == "boston_ma"
+    assert "Trip messages: DeepSeek" in body["source_notice"]
+    assert "examples, not live quotes" in body["source_notice"]
+    assert (
+        client.post(
+            f"/trip-sessions/{sid}/messages", json={"action": "confirm"}
+        ).json()["state"]
+        == "results"
+    )
 
 
 def test_failed_initial_message_leaves_no_orphan_session(live_api):
@@ -226,22 +315,71 @@ def test_failed_initial_message_leaves_no_orphan_session(live_api):
         == 503
     )
     assert len(repository) == before
+    empty = client.post("/trip-sessions", json={}).json()
+    structured = client.put(
+        f"/trip-sessions/{empty['session_id']}/draft",
+        json={
+            "start_date": "2099-06-10",
+            "end_date": "2099-06-14",
+            "travelers": [
+                {
+                    "traveler_id": traveler_id,
+                    "origin": origin,
+                    "budget_usd": 500,
+                    "max_travel_time_hours": 10,
+                }
+                for traveler_id, origin in (
+                    ("traveler_a", "Boston"),
+                    ("traveler_b", "New York"),
+                )
+            ],
+        },
+    )
+    assert structured.status_code == 200
+    assert structured.json()["state"] == "review"
 
 
-def test_retry_once_then_success(live_api):
+def test_retry_once_then_success(live_api, monkeypatch):
     client, service, script, calls = live_api
+    monkeypatch.setenv("ENABLE_LOCAL_AI_DASHBOARD", "1")
+    monkeypatch.setenv("LOCAL_AI_DASHBOARD_PASSWORD", "test-password")
 
     def handler(request, context):
-        return httpx.Response(503) if len(calls) == 1 else complete_reply()
+        if len(calls) == 1:
+            return httpx.Response(503)
+        response = complete_reply().json()
+        response["usage"] = {
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "prompt_cache_hit_tokens": 40,
+        }
+        response["system_fingerprint"] = "fp-mock-version"
+        return httpx.Response(200, json=response)
 
     script["handler"] = handler
-    assert (
-        client.post("/trip-sessions", json={"initial_message": COMPLETE}).json()[
-            "state"
-        ]
-        == "review"
-    )
+    response = client.post("/trip-sessions", json={"initial_message": COMPLETE})
+    assert response.json()["state"] == "review"
     assert len(calls) == 2
+    trace_id = response.headers["X-Trace-ID"]
+    trace = client.get(
+        f"/observability/traces/{trace_id}", auth=("local", "test-password")
+    ).json()
+    assert [
+        event["retry_attempt"]
+        for event in trace["stages"]
+        if event["stage"] == "extraction_attempt"
+    ] == [1, 2]
+    provider_calls = [
+        event for event in trace["stages"] if event["stage"] == "extraction_provider"
+    ]
+    assert len(provider_calls) == 2
+    assert "cache" not in provider_calls[0]
+    assert provider_calls[1]["cache"] == "hit"
+    assert provider_calls[1]["prompt_tokens"] == 100
+    assert provider_calls[1]["version"] == "fp-mock-version"
+    assert provider_calls[1]["estimated_cost_usd"] == 0.00004224
+    assert trace["estimated_known_cost_usd"] == 0.00004224
+    assert trace["unpriced_attempts"] == 1
 
 
 def test_short_answer_uses_only_displayed_questions(live_api):
@@ -323,8 +461,10 @@ def test_unsupported_notice_persists_until_explicit_acknowledgment(live_api, nat
     assert client.post(url, json={"action": "confirm"}).json()["state"] == "results"
 
 
-def test_invalid_acknowledgment_cannot_erase_pending_notice(live_api):
+def test_invalid_acknowledgment_cannot_erase_pending_notice(live_api, monkeypatch):
     client, service, script, _ = live_api
+    monkeypatch.setenv("ENABLE_LOCAL_AI_DASHBOARD", "1")
+    monkeypatch.setenv("LOCAL_AI_DASHBOARD_PASSWORD", "test-password")
     sid = start_complete(live_api)["session_id"]
     script["handler"] = lambda request, context: reply(
         acknowledgments=[
@@ -335,13 +475,18 @@ def test_invalid_acknowledgment_cannot_erase_pending_notice(live_api):
         ]
     )
     before = snapshot(service, sid)
-    assert (
-        client.post(
-            f"/trip-sessions/{sid}/messages", json={"message": "yes"}
-        ).status_code
-        == 502
-    )
+    response = client.post(f"/trip-sessions/{sid}/messages", json={"message": "yes"})
+    assert response.status_code == 502
     assert snapshot(service, sid) == before
+    trace = client.get(
+        f"/observability/traces/{response.headers['X-Trace-ID']}",
+        auth=("local", "test-password"),
+    ).json()
+    assert any(
+        event["stage"] == "provider_output_validation"
+        and event["validation"] == "failed"
+        for event in trace["stages"]
+    )
 
 
 def test_late_success_after_deadline_never_changes_saved_draft(live_api):

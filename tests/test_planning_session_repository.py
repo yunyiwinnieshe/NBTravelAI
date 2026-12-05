@@ -263,6 +263,7 @@ def test_sqlite_preserves_confirmed_source_and_evidence_time(
         session_id="session_1",
         state=ConversationState.NO_MATCH,
         assistant_message="No matching destinations.",
+        source_notice="Demo test data.",
         recommendation_metadata=RecommendationMetadata(
             evaluated_at=evidence_time,
             candidate_pool_version="v1.0",

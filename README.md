@@ -51,8 +51,8 @@ The v2 **agent loop** is implemented as a provider-neutral draft/revise callback
 
 - Exactly two travelers; 3-7 day leisure trips; an initial U.S. city pool.
 - Python, FastAPI, Pydantic, pytest, Ruff, Docker, and GitHub Actions.
-- Versioned JSON fixtures first, followed by provider interfaces and one live
-  provider with a fixture fallback.
+- Versioned JSON examples for offline tests, plus opt-in Duffel test-mode
+  flight searches with no automatic example fallback.
 - LLMs handle language understanding and grounded explanations only;
   deterministic code handles facts, constraints, calculations, and ranking.
 
@@ -64,10 +64,29 @@ Use Python 3.11 or later:
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e ".[dev]"
+```
+
+Run with Duffel test-mode flight searches and verified departure locations:
+
+```bash
+mkdir -p instance
+export DUFFEL_ACCESS_TOKEN="your duffel_test_ token"
+export FLIGHT_PROVIDER=duffel
+export ORIGIN_RESOLUTION_PROVIDER=duffel
+export ORIGIN_LOCATION_DB_PATH=instance/locations.sqlite3
 uvicorn travel_ai.main:app --reload
 ```
 
 Open `http://127.0.0.1:8000/docs` to try the generated API documentation.
+For an offline demo without Duffel, run
+`ALLOW_EXAMPLE_FLIGHT_RESULTS=1 uvicorn travel_ai.main:app --reload` instead.
+Without either mode, recommendation and session creation requests return 503.
+
+Start with `POST /trip-sessions`, then submit city/state origins such as
+`Boston, MA` and `New York, NY`. The resulting location IDs can also be used
+with `POST /recommendations`. Responses identify `data_mode: "duffel_test"`;
+test-mode schedules and prices are for demonstration, not current bookable
+quotes. Duffel errors return 503 without switching to saved example flights.
 
 Run quality checks with:
 
@@ -103,7 +122,29 @@ Automated extraction tests use mocked HTTP responses and make no network calls.
 For repeatable live evaluations, saved results, and comparisons after prompt or
 model changes, see the [evaluation guide](evals/preference_extraction/README.md).
 
-## Try the fixture recommendation workflow
+If message extraction fails, the saved session draft stays unchanged. Start a
+session with `POST /trip-sessions` and `{}` if the first message failed, or reuse
+the existing session ID. Send a complete form draft to
+`PUT /trip-sessions/{session_id}/draft` with the assigned `traveler_a` and
+`traveler_b` IDs, dates, origins, budgets, and travel-time limits. The server
+resolves origin IDs itself. Session responses identify the extraction and origin
+sources, and label flight schedules and prices as demo examples or Duffel test
+data. Provider errors never silently substitute example data.
+The dates below match the saved examples; use future dates supported by Duffel
+when running test-mode flight searches.
+
+```json
+{
+  "start_date": "2099-06-10",
+  "end_date": "2099-06-14",
+  "travelers": [
+    {"traveler_id": "traveler_a", "origin": "Boston, MA", "budget_usd": 500, "max_travel_time_hours": 10},
+    {"traveler_id": "traveler_b", "origin": "New York, NY", "budget_usd": 500, "max_travel_time_hours": 10}
+  ]
+}
+```
+
+## Try the example recommendation workflow
 
 With the API running, send this request. It uses the versioned test flights for
 June 10–14, 2099; these are mock prices and schedules, not live availability.
@@ -117,8 +158,12 @@ curl -X POST http://127.0.0.1:8000/recommendations \
 The response contains up to three ranked cities, flight options and category
 labels for both travelers, pair-price comparisons, and exclusion reasons.
 Dates without fixture flights return `no_match`; unsupported origins return 422.
-The endpoint defaults to fixtures and makes no external API calls. Conversational
-trip sessions can use fixture extraction or the configured DeepSeek adapter.
+`no_match` includes guidance in `explanations.no_match`; if explanation
+generation fails, the response uses the simpler `guidance` field. A temporary
+flight data failure returns 503 with a retryable error instead of a false
+`no_match` result. With `ALLOW_EXAMPLE_FLIGHT_RESULTS=1`, the endpoint uses
+saved example flights and makes no external flight-search calls. Conversational trip sessions can use
+scripted demo extraction or the configured DeepSeek adapter.
 
 ## Activity lookup and itinerary prototype
 
@@ -132,14 +177,42 @@ duplicates, and activity-budget overruns, and stops after at most three attempts
 `POST /itineraries/preview` exposes a fixture-only planner using that loop; it
 returns activity IDs and verification status, not a timed daily schedule.
 
-## Local AI-call tracing
+## Inspect a request trace locally
 
-Set `ENABLE_LOCAL_AI_DASHBOARD=1` before starting the API, then open
-`/observability/dashboard` for the local dashboard or
-`GET /observability/ai-calls` for its data: recent calls, latency, token counts, and
-failure status. This process-local view keeps the last 500 calls and is disabled
-by default. It records input/output fingerprints instead of raw traveler text.
-Estimated cost is `null` until a verified pricing configuration is added.
+Set `LOCAL_AI_DASHBOARD_PASSWORD` to a private password, then start the API with
+`ENABLE_LOCAL_AI_DASHBOARD=1 uvicorn travel_ai.main:app --reload` on your local
+machine. Make a recommendation or trip-session request and copy its `X-Trace-ID`
+response header. Open `http://127.0.0.1:8000/observability/dashboard` and sign
+in as `local` with that password, or inspect one trace directly with:
+
+```sh
+curl -u local http://127.0.0.1:8000/observability/traces/YOUR_TRACE_ID
+```
+
+`GET /observability/traces` lists recent request traces. One ID follows provider
+calls, constraint checks, ranking, explanation generation, response validation,
+and HTTP response for a recommendation request. A trip-session confirmation also
+records whether it reused a cached result. Extraction requests include provider
+calls, validation, and numbered retry attempts when applicable. Each stage has a
+latency and status; errors contain only an exception type. DeepSeek calls include
+model ID, token counts, and reported prompt-cache behavior when available.
+For `deepseek-flash`, `estimated_cost_usd` uses the published peak input/output
+rates checked on 2026-11-15, so it is a conservative estimate rather than a bill.
+Each trace sums attempts with known usage as `estimated_known_cost_usd` and counts
+attempts without usage in `unpriced_attempts`. Unknown models or missing usage
+leave the call estimate `null`. Fixture calls do not report cache status; the
+session recommendation cache reports hit or miss.
+
+Each destination also has a plain-language `explanation` built from validated
+score and flight fields. If that step fails, the scores and flight options are
+still returned with `explanation: null`, and the trace records the failure.
+
+The view is disabled by default and requires both the enable flag and password.
+Keep it local, or use HTTPS if accessed through a shared network. It keeps the
+last 2,000 stage events and 500 AI calls in process memory;
+restart clears them. It does not retain message text, trip details, credentials,
+or provider error bodies. The separate `GET /observability/ai-calls` view retains
+the existing input/output fingerprints rather than raw traveler text.
 
 ## Conversation evaluation and Postman
 

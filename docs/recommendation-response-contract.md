@@ -3,6 +3,11 @@
 **Status:** Pydantic contract and fixture-backed service/API population implemented
 **Scope:** The public success and no-match response from `POST /recommendations`
 
+The contract, restricted evidence input, generation rules, and offline evaluation
+are defined in [Grounded recommendation explanations](grounded-recommendation-explanations.md).
+Completed responses include status-aligned explanations when generation succeeds.
+If it fails, `explanations` is `null` and the validated scores and flights remain.
+
 ## Response structure
 
 ```text
@@ -19,11 +24,17 @@ RecommendationResponse
 │   └── flight_options_by_traveler
 │       └── 1–4 distinct category-winning FlightOption objects per traveler
 ├── exclusions
+├── explanations (grounded destination or no-match text; null on failure)
+├── guidance (only when no-match explanation fails)
 └── metadata
 ```
 
 The API uses a compact `FlightOption` model. Provider-only details and raw
 Duffel payloads stay inside the provider layer.
+
+The `explanations` object is assembled from validated recommendation evidence.
+If explanation construction fails, it is `null` and the scores and flights
+remain available.
 
 ## Recommended pair and city score
 
@@ -100,14 +111,23 @@ and compatibility metrics; it does not silently change the destination score.
 can form a valid same-airport pair. Internal offer-level failures remain logs
 rather than expanding the public response.
 
-`metadata` records the evaluation timestamp, candidate-pool version, either
-`fixture` or `live` data mode, and the number of eligible destinations. These fields make
-test results and demonstrations reproducible.
+When no example city qualifies, `explanations.no_match.guidance` suggests
+adjusting a budget, travel-time limit, date, or origin. If explanation
+generation fails, the top-level `guidance` supplies a simpler next step.
+A provider failure returns a retryable 503 error instead of claiming that no
+destination matches.
+
+`metadata` records the evaluation timestamp, candidate-pool version, data mode,
+and the number of eligible destinations. `fixture` identifies saved examples;
+`duffel_test` identifies Duffel test-mode results. Both are demonstration data,
+not current bookable prices. These fields make test results reproducible.
 
 ## Endpoint behavior
 
-`POST /recommendations` populates this contract through the fixture workflow.
+`POST /recommendations` uses saved examples only when
+`ALLOW_EXAMPLE_FLIGHT_RESULTS=1`, or Duffel test-mode offers when
+`FLIGHT_PROVIDER=duffel` with a test token. Without either, it returns 503.
 It returns HTTP 200 with `success` or `no_match`, at most three recommendations,
-and the total eligible destination count before truncation. Unsupported fixture
-origins and invalid requests return HTTP 422. Live integration remains pending;
-the current response always identifies its data mode as `fixture`.
+and the total eligible destination count before truncation. Unsupported origins
+and invalid requests return HTTP 422. Duffel failures return 503 without
+substituting saved examples.

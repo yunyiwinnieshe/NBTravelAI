@@ -14,6 +14,7 @@ from travel_ai.clients.duffel import (
     DuffelSettings,
 )
 from travel_ai.providers.duffel import DuffelAirportPlaceProvider
+from travel_ai.routers.recommendations import get_recommendation_service
 from travel_ai.schemas.preference_extraction import (
     MissingField,
     MissingFieldReason,
@@ -41,7 +42,6 @@ from travel_ai.services.planning_session_repository import (
     SQLitePlanningSessionRepository,
 )
 from travel_ai.services.preference_extraction import FixturePreferenceExtractor
-from travel_ai.services.recommendation_service import RecommendationService
 from travel_ai.services.session_extraction import (
     SessionExtractionPolicy,
     SessionPreferenceExtractor,
@@ -57,7 +57,7 @@ router = APIRouter(prefix="/trip-sessions", tags=["trip sessions"])
 
 @lru_cache
 def get_trip_session_service() -> TripSessionService:
-    """Choose extraction, persistence, and origin resolution from configuration."""
+    """Choose extraction, persistence, origin, and flight sources from configuration."""
     session_database_path = os.getenv("PLANNING_SESSION_DB_PATH")
     repository = (
         SQLitePlanningSessionRepository(Path(session_database_path))
@@ -85,9 +85,10 @@ def get_trip_session_service() -> TripSessionService:
         policy = SessionExtractionPolicy.from_environment()
         return TripSessionService(
             SessionPreferenceExtractor(DeepSeekPreferenceExtractor(), policy),
-            RecommendationService(),
+            get_recommendation_service(),
             origin_resolver=origin_resolver,
             repository=repository,
+            extraction_source="deepseek",
         )
     if provider != "fixture":
         raise DeepSeekConfigurationError(
@@ -165,7 +166,7 @@ def get_trip_session_service() -> TripSessionService:
     )
     return TripSessionService(
         extractor,
-        RecommendationService(),
+        get_recommendation_service(),
         origin_resolver,
         repository=repository,
     )
@@ -221,6 +222,28 @@ def add_trip_session_message(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(error),
         ) from error
+
+
+@router.put("/{session_id}/draft", response_model=ConversationTurnResponse)
+def replace_trip_session_draft(
+    session_id: str,
+    draft: TripRequestDraft,
+    service: Annotated[TripSessionService, Depends(get_trip_session_service)],
+) -> ConversationTurnResponse:
+    """Replace the saved draft with validated structured form input."""
+    try:
+        return service.replace_draft(session_id, draft)
+    except TripSessionNotFoundError as error:
+        raise HTTPException(
+            status_code=404, detail="trip session was not found"
+        ) from error
+    except PlanningSessionConflictError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="trip session changed; reload it and try again",
+        ) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @router.post(
