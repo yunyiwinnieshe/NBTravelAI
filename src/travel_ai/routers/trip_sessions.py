@@ -36,6 +36,11 @@ from travel_ai.services.live_origin_resolution import (
     DuffelOriginResolver,
     SQLiteLocationStore,
 )
+from travel_ai.services.planning_session_repository import (
+    InMemoryPlanningSessionRepository,
+    PlanningSessionConflictError,
+    SQLitePlanningSessionRepository,
+)
 from travel_ai.services.preference_extraction import FixturePreferenceExtractor
 from travel_ai.services.session_extraction import (
     SessionExtractionPolicy,
@@ -52,7 +57,13 @@ router = APIRouter(prefix="/trip-sessions", tags=["trip sessions"])
 
 @lru_cache
 def get_trip_session_service() -> TripSessionService:
-    """Choose extraction and origin resolution for the flight data source."""
+    """Choose extraction, persistence, origin, and flight sources from configuration."""
+    session_database_path = os.getenv("PLANNING_SESSION_DB_PATH")
+    repository = (
+        SQLitePlanningSessionRepository(Path(session_database_path))
+        if session_database_path
+        else InMemoryPlanningSessionRepository()
+    )
     origin_mode = os.getenv("ORIGIN_RESOLUTION_PROVIDER", "fixture").strip().lower()
     origin_resolver = None
     if origin_mode == "duffel":
@@ -76,6 +87,7 @@ def get_trip_session_service() -> TripSessionService:
             SessionPreferenceExtractor(DeepSeekPreferenceExtractor(), policy),
             get_recommendation_service(),
             origin_resolver=origin_resolver,
+            repository=repository,
             extraction_source="deepseek",
         )
     if provider != "fixture":
@@ -152,7 +164,12 @@ def get_trip_session_service() -> TripSessionService:
             ),
         }
     )
-    return TripSessionService(extractor, get_recommendation_service(), origin_resolver)
+    return TripSessionService(
+        extractor,
+        get_recommendation_service(),
+        origin_resolver,
+        repository=repository,
+    )
 
 
 @router.post(
@@ -195,6 +212,11 @@ def add_trip_session_message(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="trip session was not found",
         ) from error
+    except PlanningSessionConflictError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="trip session changed; reload it and try again",
+        ) from error
     except ValueError as error:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -215,6 +237,11 @@ def replace_trip_session_draft(
         raise HTTPException(
             status_code=404, detail="trip session was not found"
         ) from error
+    except PlanningSessionConflictError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="trip session changed; reload it and try again",
+        ) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -233,6 +260,11 @@ def confirm_trip_session(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="trip session was not found",
+        ) from error
+    except PlanningSessionConflictError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="trip session changed; reload it and try again",
         ) from error
     except TripSessionNotReadyError as error:
         raise HTTPException(
