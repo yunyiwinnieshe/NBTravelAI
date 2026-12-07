@@ -94,6 +94,97 @@ def test_sparse_budget_preserves_ids_and_input(draft):
     assert result.status == "ready_for_review"
 
 
+def test_missing_field_claims_do_not_reopen_saved_or_newly_answered_fields(draft):
+    own_budget = "travelers.traveler_a.budget_usd"
+    companion_budget = "travelers.traveler_b.budget_usd"
+    result = run(
+        draft,
+        body(
+            operations=[op(own_budget, 800)],
+            missing_fields=[
+                {
+                    "field_path": path,
+                    "reason": "missing",
+                    "clarification_question": "What is the missing detail?",
+                }
+                for path in ("start_date", own_budget, companion_budget)
+            ],
+        ),
+    )
+
+    assert result.status == "ready_for_review"
+    assert result.missing_fields == []
+    assert result.draft.travelers[0].budget_usd == 800
+
+
+def test_companion_can_be_named_in_the_first_turn(draft):
+    draft.travelers[1].display_name = None
+    message = "me and ivy are traveling, i am from SF and she is from chicago"
+    result = run(
+        draft,
+        body(
+            [
+                op("travelers.traveler_b.display_name", "Ivy", evidence="me and ivy"),
+                op(
+                    "travelers.traveler_b.origin",
+                    "Chicago",
+                    evidence="she is from chicago",
+                ),
+            ]
+        ),
+        message=message,
+    )
+
+    assert result.draft.travelers[1].display_name == "Ivy"
+    assert result.draft.travelers[1].origin == "Chicago"
+
+
+@pytest.mark.parametrize(
+    ("message", "guess", "question"),
+    [
+        (
+            "dec 26–29 works for both of us",
+            ("2026-12-26", "2026-12-29"),
+            "Did you mean December 26, 2026 to December 29, 2026?",
+        ),
+        (
+            "aug 12 to aug 15",
+            ("2026-08-12", "2026-08-15"),
+            "Did you mean August 12, 2027 to August 15, 2027?",
+        ),
+        (
+            "dec 30 to jan 2",
+            ("2026-12-30", "2026-01-02"),
+            "Did you mean December 30, 2026 to January 2, 2027?",
+        ),
+        ("dec 24 through 26, 2027", ("2027-12-24", "2027-12-26"), None),
+    ],
+)
+def test_yearless_dates_propose_a_range_before_saving(draft, message, guess, question):
+    result = run(
+        draft,
+        body(
+            [
+                op(path, day, evidence=message)
+                for path, day in zip(("start_date", "end_date"), guess, strict=True)
+            ]
+        ),
+        message=message,
+    )
+
+    if question:
+        assert result.planner_reply.text == question
+        assert result.planner_reply.question_field == "start_date"
+        assert result.draft.start_date is None
+        assert result.draft.end_date is None
+    else:
+        assert result.planner_reply is None
+        assert (
+            result.draft.start_date.isoformat(),
+            result.draft.end_date.isoformat(),
+        ) == guess
+
+
 def test_empty_message_result_is_noop_not_a_copy_of_draft(draft):
     result = run(draft, body(), message="Hello")
     assert result.draft.model_dump(exclude_unset=True) == {

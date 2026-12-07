@@ -107,3 +107,80 @@ See [evaluation results](../evals/conversations/README.md) and
 after a fix, save a new report, and compare case outcomes. The first run covers
 this small development dataset, not all possible user messages. Offline failure
 and timeout regression tests remain in the normal pytest suite.
+
+## Manual conversation checks, December 6, 2026
+
+Replayed five synthetic conversations through the local FastAPI trip-session
+endpoints with `deepseek-flash`, Duffel Places, and Duffel test-mode offers.
+Each conversation started with a fresh session. The reference date was December
+6, 2026 in Pacific time. The final run returned HTTP 200 on all 17 requests. For
+each turn, we checked the visible reply, the field it asked about, the saved
+draft, and the session state.
+
+### Shorthand and a misspelled destination
+
+1. `hey! i'm flying from SF, my freind Ivy is coming from san diego, and we'd love to go to settle`
+2. `yep that's right`
+3. `dec 26–29 works for both of us`
+4. `yep those dates are right`
+5. `i can do $700 round trip, ivy can do $500. 6 hours max each way for both of us`
+
+The planner resolved SF to San Francisco and asked whether the destination was
+Seattle. Seattle was saved after the first confirmation. The planner proposed
+December 26–29, 2026, and saved both dates after the second confirmation. It then
+asked for the next missing detail and reached review with budgets of $700 and
+$500. Before the changes, the replay asked for a city and state for SF, saved the
+December dates early, asked for the same budget twice, and left the destination
+unresolved.
+
+### Past month and day, with separate budgets
+
+1. `me and ivy are flying from san franscisco and she is out of chicago. nov 12 to nov 15 would be great`
+2. `yes those dates work`
+3. `i can spend 800 round trip`
+4. `500 for ivy, and we can each do 8 hours max`
+
+The first turn kept the companion's name and Chicago origin and proposed
+November 12–15, 2027. After confirmation, the planner accepted the speaker's $800
+budget and asked for Ivy's. The final draft held separate budgets and shared
+eight-hour limits. The first turn previously returned HTTP 502 when validation
+rejected the extraction's companion assignment.
+
+### Explicit year, a correction, and a flight search
+
+1. `i'm flying from SF and ivy from san diego. dec 24-26 2026. $700 each for flights and max 6hrs each way. thinking las vegas`
+2. `actually mine is 800, ivy's is still 700`
+3. Send `{"action":"confirm"}`.
+
+The first turn reached review with the stated year. The edit changed only the
+speaker's budget. Confirmation returned Las Vegas with `data_mode: duffel_test`.
+
+### Cross-year range and a rejected proposal
+
+1. `can we do dec 30 to jan 2? i'm flying from dallas and my friend from chicago. 800 bucks each round trip, 8h max each way`
+2. `no, dec 27 to dec 30 instead`
+3. `yep`
+
+The planner proposed December 30, 2026 to January 2, 2027. The replacement range
+also waited for approval. The final draft used December 27–30, 2026. The original
+code saved both proposed ranges immediately.
+
+### No match after confirmation
+
+1. `i'm flying out of ORD and my friend out of DFW, jan 24 to jan 27 2027, $1 round-trip each and 10 hours one way each. miami please.`
+2. Send `{"action":"confirm"}`.
+
+The API returned `no_match`, an empty recommendations list, and guidance to
+adjust the trip.
+
+### Repeat the manual checks
+
+Start the browser demo with `./start-demo.command` and use the URL it prints as
+the Postman base URL, omitting `/demo/`. Start each case with `POST /trip-sessions`
+and `{"initial_message":"…"}`. Use the returned `session_id` for later
+`POST /trip-sessions/{session_id}/messages` calls with `{"message":"…"}` or the
+structured confirmation action. Compare `assistant_message` and
+`pending_questions` with `trip_request_draft` after each turn. When running on a
+later date, choose month/day examples that are upcoming or past relative to that
+day and update the expected years. Duffel test availability can vary between
+runs, and DeepSeek can vary its wording.

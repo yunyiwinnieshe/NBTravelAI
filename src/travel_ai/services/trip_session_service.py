@@ -729,8 +729,8 @@ class TripSessionService:
         }
         draft = session.draft
         for key, question in (
-            ("start_date", "When would you like to leave? Please include the year."),
-            ("end_date", "When would you like to return? Please include the year."),
+            ("start_date", "When would you like to leave?"),
+            ("end_date", "When would you like to return?"),
         ):
             if getattr(draft, key) is None:
                 questions.setdefault(key, question)

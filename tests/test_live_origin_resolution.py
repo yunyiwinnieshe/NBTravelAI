@@ -129,6 +129,17 @@ def test_city_state_filters_ourairports_and_reuses_id_after_resolver_restart(
     assert b"duffel_test_" not in (tmp_path / "locations.sqlite3").read_bytes()
 
 
+def test_sf_shorthand_uses_city_resolution(tmp_path: Path) -> None:
+    sfo = airport("SFO", "San Francisco International", "arp_sfo_us", "San Francisco")
+    lookup = resolver(
+        tmp_path,
+        {"San Francisco": [city("San Francisco", "SFO", "cit_sfo_us", [sfo])]},
+    )
+
+    assert lookup.resolve("sf") == lookup.resolve("San Francisco, CA")
+    assert lookup.location_store.get_airports(lookup.resolve("SF")) == ["SFO"]
+
+
 def test_city_state_uses_airport_suggestions_when_duffel_omits_city(
     tmp_path: Path,
 ) -> None:
