@@ -353,10 +353,13 @@ model or provider failures do not crash the service.
 
 **Goal:** Make the tested system easy for a recruiter to try.
 
-- Build a minimal interface for request entry, extracted-field confirmation,
-  top-three comparison, scores, warnings, and destination selection.
-- Add clear fixture/source and estimate labels in every result state.
-- Verify accessible loading, error, source, and estimate states.
+- Support trip entry and confirmation. Compare up to three destinations by
+  score, airfare, travel time, and arrival gap. Let users choose a destination
+  and view the recommended flights and alternatives.
+- Label fares and schedules as Duffel test data. Show a warning when a search
+  fails and offer next steps when no destination qualifies.
+- Use the [Week 11 comparison design](design-decisions.md#2026-12-06--week-11-recommendation-comparison)
+  for the scope of flight choices, freshness labels, and accessibility checks.
 
 **Exit criterion:** A new user can complete the core workflow in a local clean
 browser, including clarification, confirmation, and result comparison.

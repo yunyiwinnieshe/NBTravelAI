@@ -1,5 +1,20 @@
 # Design decisions
 
+## 2026-12-06 — Week 11 recommendation comparison
+
+The Waypoint demo shows up to three ranked destinations with fit scores,
+combined airfare and travel time, arrival gaps, and flight options for both
+travelers. The recommended pair appears first, with alternatives available to
+expand. Choosing a destination marks it as a favorite in the current demo.
+Individual flight options are for comparison only.
+
+The results identify fares and schedules as Duffel test data. Search failures
+show a message, and the empty state offers ways to adjust the trip. The API
+retains the evaluation timestamp. Displaying a freshness timestamp and running
+a dedicated accessibility verification pass are outside the Week 11 scope.
+
+See the [Week 11 timeline](project-timeline.md#week-11---demo-ui).
+
 ## 2026-09-16 — Internal IDs for confirmed origin locations
 
 **Status:** Implemented for opt-in planning-session origin resolution. Planning
