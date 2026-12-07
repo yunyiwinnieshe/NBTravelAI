@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from travel_ai.providers.duffel import DuffelFlightOfferProvider
 from travel_ai.schemas.preference_extraction import (
+    PlannerReply,
     PreferenceExtractionResult,
 )
 from travel_ai.schemas.sessions import (
@@ -51,6 +52,16 @@ class TripSessionNotReadyError(ValueError):
 
 class FixtureOriginResolutionError(OriginResolutionError):
     """A fixture conversation named an origin outside the supported mapping."""
+
+
+_DATE_RANGE_GUIDANCE = (
+    "This demo supports 3–7 days. Which date would you like to change?"
+)
+_TRIP_FIELDS = ("start_date", "end_date", "destination_region", "destination_city")
+
+
+def _usd(amount: float) -> str:
+    return f"${amount:,.2f}".rstrip("0").rstrip(".")
 
 
 class OriginResolver(Protocol):
@@ -157,7 +168,7 @@ class TripSessionService:
             return self._session_locks.setdefault(session_id, RLock())
 
     def create_session(self, initial_message: str | None) -> ConversationTurnResponse:
-        """Create a session and optionally process its first fixture message."""
+        """Create a session and optionally process the opening chat message."""
         self.recommendation_service.ensure_available()
         session_id = str(uuid4())
         session = PlanningSessionRecord(
@@ -169,9 +180,7 @@ class TripSessionService:
                 ]
             ),
             state=ConversationState.COLLECTING,
-            missing_questions=["Tell me where each traveler is leaving from."],
         )
-        self._refresh_state(session)
         session_lock = RLock()
         if initial_message is not None:
             with session_lock:
@@ -182,6 +191,7 @@ class TripSessionService:
             with self._session_locks_guard:
                 self._session_locks[session_id] = session_lock
             return response
+        self._refresh_state(session)
         self.repository.create(session)
         with self._session_locks_guard:
             self._session_locks[session_id] = session_lock
@@ -233,7 +243,7 @@ class TripSessionService:
                 context=context.model_copy(deep=True),
             )
         with stage("session_draft_validation", validation="passed"):
-            self._apply_extraction(candidate, result)
+            validation_issues = self._apply_extraction(candidate, result)
         for path, question in candidate.issues.items():
             if path not in session.issues or question != session.issues[path]:
                 candidate.question_context[path] = message
@@ -255,12 +265,57 @@ class TripSessionService:
                     self._defer_request(candidate, acknowledgment.request_id)
             candidate.confirmed_result = None
             self._refresh_state(candidate)
+        candidate.model_question = None
+        reply = (
+            self._accept_planner_reply(candidate, result.planner_reply, message)
+            if not validation_issues
+            else None
+        )
         candidate = self._validated_copy(candidate)
         if candidate.confirmed_result is not None:
             response = candidate.confirmed_result.model_copy(deep=True)
         else:
-            response = self._response(session_id, candidate)
+            response = self._response(
+                session_id, candidate, session.draft, set(session.unsupported), reply
+            )
         return candidate, response
+
+    @staticmethod
+    def _accept_planner_reply(
+        session: PlanningSessionRecord, reply: PlannerReply | None, user_message: str
+    ) -> str | None:
+        """Use model wording only when it matches the validated turn state."""
+        if (
+            reply is None
+            or session.unsupported
+            or re.search(
+                r"\b(unsupported|outside this demo|traveler[ _][ab])\b",
+                reply.text,
+                re.I,
+            )
+        ):
+            return None
+        if session.state == ConversationState.REVIEW:
+            if reply.question_field is None and "?" not in reply.text:
+                return reply.text
+            return None
+        path = reply.question_field
+        if (
+            session.state != ConversationState.COLLECTING
+            or path is None
+            or path == "request"
+            or path not in session.missing_fields
+            or not reply.text.endswith("?")
+            or reply.text.count("?") != 1
+            or any(q.endswith(_DATE_RANGE_GUIDANCE) for q in session.missing_questions)
+        ):
+            return None
+        session.model_question = PendingQuestion(
+            field_path=path,
+            question=reply.text,
+            source_message=session.question_context.get(path, user_message),
+        )
+        return reply.text
 
     def replace_draft(
         self, session_id: str, draft: TripRequestDraft
@@ -279,6 +334,7 @@ class TripSessionService:
                 traveler.origin_id = None
             candidate.issues = {}
             candidate.question_context = {}
+            candidate.model_question = None
             candidate.confirmed_result = None
             with stage("session_draft_validation", validation="passed"):
                 self._validate_updates(candidate, previous)
@@ -297,18 +353,40 @@ class TripSessionService:
 
     @staticmethod
     def _pending_questions(session: PlanningSessionRecord) -> list[PendingQuestion]:
-        count = 2 if session.unsupported else 3
+        if (
+            session.model_question
+            and session.model_question.field_path in session.missing_fields
+        ):
+            return [session.model_question.model_copy()]
+        count = 2
+        conflict = next(
+            (
+                (path, question)
+                for path, question in zip(
+                    session.missing_fields, session.missing_questions, strict=True
+                )
+                if question.endswith(_DATE_RANGE_GUIDANCE)
+            ),
+            None,
+        )
+        selected = (
+            [conflict]
+            if conflict is not None
+            else list(
+                zip(
+                    session.missing_fields[:count],
+                    session.missing_questions[:count],
+                    strict=True,
+                )
+            )
+        )
         return [
             PendingQuestion(
                 field_path=path,
                 question=question,
                 source_message=session.question_context.get(path),
             )
-            for path, question in zip(
-                session.missing_fields[:count],
-                session.missing_questions[:count],
-                strict=True,
-            )
+            for path, question in selected
         ]
 
     @staticmethod
@@ -427,7 +505,7 @@ class TripSessionService:
         self,
         session: PlanningSessionRecord,
         result: PreferenceExtractionResult,
-    ) -> None:
+    ) -> dict[str, str]:
         """Merge valid mentioned fields, retaining unresolved issues across turns."""
         expected_ids = [traveler.traveler_id for traveler in session.draft.travelers]
         returned_ids = [traveler.traveler_id for traveler in result.draft.travelers]
@@ -446,8 +524,13 @@ class TripSessionService:
                     explanation=unsupported.explanation,
                 )
         for issue in result.missing_fields:
-            if issue.reason == "unsupported" and not any(
-                n.field_path == issue.field_path for n in session.unsupported.values()
+            if (
+                issue.reason == "unsupported"
+                and not issue.field_path.endswith(".origin")
+                and not any(
+                    n.field_path == issue.field_path
+                    for n in session.unsupported.values()
+                )
             ):
                 request_id = str(uuid4())
                 session.unsupported[request_id] = UnsupportedRequestNotice(
@@ -457,7 +540,7 @@ class TripSessionService:
                     field_path=issue.field_path,
                 )
         updates = result.draft.model_dump(exclude_unset=True)
-        provided_paths = {key for key in ("start_date", "end_date") if key in updates}
+        provided_paths = {key for key in _TRIP_FIELDS if key in updates}
         for traveler_update in updates.get("travelers", []):
             provided_paths.update(
                 f"travelers.{traveler_update['traveler_id']}.{key}"
@@ -482,10 +565,16 @@ class TripSessionService:
                 }
             )
         }
-        for key in ("start_date", "end_date"):
+        for key in _TRIP_FIELDS:
             if key in updates and key not in reported:
                 setattr(session.draft, key, updates[key])
                 session.issues.pop(key, None)
+        if updates.get("destination_city") and "destination_city" not in reported:
+            session.draft.destination_region = None
+            session.issues.pop("destination_region", None)
+        elif updates.get("destination_region") and "destination_region" not in reported:
+            session.draft.destination_city = None
+            session.issues.pop("destination_city", None)
         for update in updates.get("travelers", []):
             traveler = next(
                 t
@@ -529,32 +618,62 @@ class TripSessionService:
                     if p != path and not p.startswith(path + ".")
                 }
         session.issues.update(reported)
-        self._validate_updates(session, previous)
+        validation_issues = self._validate_updates(session, previous)
         if session.draft != previous or session.issues or session.unsupported:
             session.confirmed_result = None
         if session.confirmed_result is None:
             self._refresh_state(session)
+        return validation_issues
 
     def _validate_updates(
         self, session: PlanningSessionRecord, previous: TripRequestDraft
-    ) -> None:
+    ) -> dict[str, str]:
         """Reject invalid dates and origins without discarding other valid updates."""
         draft = session.draft
+        validation_issues = {}
         if draft.start_date is not None and draft.start_date < date.today():
             draft.start_date = previous.start_date
-            session.issues["start_date"] = (
+            validation_issues["start_date"] = (
                 "What is your departure date, today or later?"
             )
-        if (
-            draft.start_date
-            and draft.end_date
-            and not 3 <= (draft.end_date - draft.start_date).days + 1 <= 7
-        ):
-            draft.start_date, draft.end_date = previous.start_date, previous.end_date
-            session.issues["end_date"] = (
-                "What exact dates would you like for a 3–7 day trip?"
-            )
+        if draft.start_date and draft.end_date:
+            duration = (draft.end_date - draft.start_date).days + 1
+            if not 3 <= duration <= 7:
+                start = (
+                    f"{draft.start_date:%b} {draft.start_date.day}, "
+                    f"{draft.start_date.year}"
+                )
+                end = f"{draft.end_date:%b} {draft.end_date.day}, {draft.end_date.year}"
+                detail = (
+                    f"{start} to {end} spans {duration} calendar days"
+                    if duration > 0
+                    else f"the return on {end} is before the departure on {start}"
+                )
+                issue_path = (
+                    "start_date"
+                    if draft.start_date != previous.start_date
+                    and draft.end_date == previous.end_date
+                    else "end_date"
+                )
+                validation_issues[issue_path] = (
+                    f"{detail[0].upper()}{detail[1:]}. {_DATE_RANGE_GUIDANCE}"
+                )
+                if (
+                    previous.start_date
+                    and previous.end_date
+                    and 3 <= (previous.end_date - previous.start_date).days + 1 <= 7
+                ):
+                    draft.start_date, draft.end_date = (
+                        previous.start_date,
+                        previous.end_date,
+                    )
+            elif (draft.start_date, draft.end_date) != (
+                previous.start_date,
+                previous.end_date,
+            ) and session.issues.get("end_date", "").endswith(_DATE_RANGE_GUIDANCE):
+                session.issues.pop("end_date")
         for traveler, old in zip(draft.travelers, previous.travelers, strict=True):
+            label = traveler.display_name or "your companion"
             if traveler.origin == old.origin and old.origin_id is not None:
                 traveler.origin_id = old.origin_id
                 continue
@@ -570,11 +689,18 @@ class TripSessionService:
                 else:
                     traveler.origin_id = None
             except OriginResolutionError as error:
-                session.issues[f"travelers.{traveler.traveler_id}.origin"] = (
+                validation_issues[f"travelers.{traveler.traveler_id}.origin"] = (
                     str(error)
                     if not isinstance(error, FixtureOriginResolutionError)
-                    else f"Which place does {traveler.display_label} mean? "
-                    "This demo supports Boston or New York."
+                    else (
+                        "Which place did you mean? "
+                        if (
+                            traveler.traveler_id == "traveler_a"
+                            and not traveler.display_name
+                        )
+                        else f"Which place did you mean for {label}? "
+                    )
+                    + "This demo supports Boston or New York."
                 )
                 traveler.origin, traveler.origin_id = old.origin, old.origin_id
         origins = [t.origin_id for t in draft.travelers]
@@ -586,12 +712,14 @@ class TripSessionService:
                     traveler.origin != old.origin
                     and old.origin_id != traveler.origin_id
                 ):
-                    session.issues[f"travelers.{traveler.traveler_id}.origin"] = (
+                    validation_issues[f"travelers.{traveler.traveler_id}.origin"] = (
                         "Which distinct origin should this traveler use? "
                         "The travelers must leave from different places."
                     )
                     traveler.origin, traveler.origin_id = old.origin, old.origin_id
                     break
+        session.issues.update(validation_issues)
+        return validation_issues
 
     def _refresh_state(self, session: PlanningSessionRecord) -> None:
         """Determine readiness independently of the extractor's status claim."""
@@ -600,23 +728,30 @@ class TripSessionService:
             p: q for p, q in session.issues.items() if p not in unsupported_paths
         }
         draft = session.draft
-        for key in ("start_date", "end_date"):
+        for key, question in (
+            ("start_date", "When would you like to leave? Please include the year."),
+            ("end_date", "When would you like to return? Please include the year."),
+        ):
             if getattr(draft, key) is None:
-                questions.setdefault(
-                    key,
-                    f"What is your exact {key.replace('_', ' ')}, including the year?",
-                )
+                questions.setdefault(key, question)
         for traveler in draft.travelers:
+            is_you = traveler.traveler_id == "traveler_a" and not traveler.display_name
+            label = traveler.display_name or "your companion"
+            possessive = "your" if is_you else f"{label}'s"
             for key, question in (
-                ("origin", f"Where is {traveler.display_label} leaving from?"),
+                (
+                    "origin",
+                    "Where are you leaving from?"
+                    if is_you
+                    else f"Where is {label} leaving from?",
+                ),
                 (
                     "budget_usd",
-                    f"What is {traveler.display_label}'s maximum round-trip "
-                    "airfare budget in USD?",
+                    f"What is {possessive} maximum round-trip airfare budget in USD?",
                 ),
                 (
                     "max_travel_time_hours",
-                    f"What is {traveler.display_label}'s maximum one-way "
+                    f"What is {possessive} maximum one-way "
                     "travel time in hours, including layovers?",
                 ),
             ):
@@ -632,7 +767,17 @@ class TripSessionService:
                     "Please correct the dates, distinct origins, budgets, or "
                     "travel-time limits to match the trip requirements."
                 )
-        ordered = sorted(questions, key=lambda p: "preferences" in p)
+        order = {
+            "travelers.traveler_a.origin": 0,
+            "travelers.traveler_b.origin": 1,
+            "start_date": 2,
+            "end_date": 3,
+            "travelers.traveler_a.budget_usd": 4,
+            "travelers.traveler_b.budget_usd": 5,
+            "travelers.traveler_a.max_travel_time_hours": 6,
+            "travelers.traveler_b.max_travel_time_hours": 7,
+        }
+        ordered = sorted(questions, key=lambda p: order.get(p, 8))
         session.missing_fields = ordered
         session.missing_questions = [questions[p] for p in ordered]
         session.state = (
@@ -645,43 +790,89 @@ class TripSessionService:
         self,
         session_id: str,
         session: PlanningSessionRecord,
+        previous_draft: TripRequestDraft | None = None,
+        previous_unsupported: set[str] | None = None,
+        planner_reply: str | None = None,
     ) -> ConversationTurnResponse:
         if session.state == ConversationState.REVIEW:
             lines = [
-                f"Travel dates: {session.draft.start_date} to {session.draft.end_date}."
+                planner_reply or "Here's the trip I have:",
+                f"Travel dates: {session.draft.start_date:%b} "
+                f"{session.draft.start_date.day}, {session.draft.start_date.year} "
+                f"to {session.draft.end_date:%b} "
+                f"{session.draft.end_date.day}, {session.draft.end_date.year}.",
             ]
-            for traveler in session.draft.travelers:
-                preferences = traveler.preferences.model_dump(
-                    mode="json", exclude_none=True
-                )
-                description = (
-                    str(preferences)
-                    if traveler.preferences.interest_tags
-                    or traveler.preferences.temperature_range
-                    else "none provided"
-                )
+            if session.draft.destination_city:
                 lines.append(
-                    f"{traveler.display_label}: {traveler.origin} "
-                    f"({traveler.origin_id}); airfare budget ${traveler.budget_usd} "
-                    f"USD; maximum one-way time {traveler.max_travel_time_hours} "
-                    f"hours including layovers. Preferences: {description}."
+                    f"We'll look at flights to {session.draft.destination_city}."
                 )
+            elif session.draft.destination_region:
+                region = session.draft.destination_region.replace("_", " ").title()
+                lines.append(f"We'll look at {region} destinations.")
+            for traveler in session.draft.travelers:
+                subject = (
+                    "You'd"
+                    if (
+                        traveler.traveler_id == "traveler_a"
+                        and not traveler.display_name
+                    )
+                    else f"{traveler.display_label} would"
+                )
+                line = (
+                    f"{subject} leave from {traveler.origin}, "
+                    f"up to {_usd(traveler.budget_usd)} for round-trip flights, "
+                    f"and up to {traveler.max_travel_time_hours:g} hours each way."
+                )
+                interests = traveler.preferences.interest_tags
+                if interests:
+                    line += (
+                        " Interests: "
+                        + ", ".join(tag.value.replace("_", " ") for tag in interests)
+                        + "."
+                    )
+                temperature = traveler.preferences.temperature_range
+                if temperature:
+                    line += (
+                        f" Preferred temperature: {temperature.minimum_celsius:g}–"
+                        f"{temperature.maximum_celsius:g}°C."
+                    )
+                lines.append(line)
             if session.deferred:
                 lines.append("Not included, as agreed: " + "; ".join(session.deferred))
-            lines.append("Confirm this trip request to find destinations.")
             assistant_message = "\n".join(lines)
+        elif planner_reply is not None:
+            assistant_message = planner_reply
         else:
             questions = [q.question for q in self._pending_questions(session)]
-            assistant_message = "\n".join(questions)
+            acknowledgment = self._acknowledge(previous_draft, session.draft)
+            if (
+                previous_draft is not None
+                and not acknowledgment
+                and questions
+                and questions[0].endswith(_DATE_RANGE_GUIDANCE)
+            ):
+                acknowledgment = ["I have the dates you gave me."]
+            assistant_message = " ".join((*acknowledgment, *questions))
             if session.unsupported:
-                limitations = "\n".join(
-                    n.explanation for n in session.unsupported.values()
-                )
-                assistant_message = (
-                    limitations
-                    + "\nCan we continue without these unsupported requests?"
-                    + ("\n" + assistant_message if assistant_message else "")
-                )
+                new_notices = [
+                    notice.explanation
+                    for request_id, notice in session.unsupported.items()
+                    if previous_unsupported is None
+                    or request_id not in previous_unsupported
+                ]
+                if new_notices:
+                    assistant_message = " ".join(
+                        (
+                            *new_notices,
+                            "We can continue without that request if you'd like.",
+                            assistant_message,
+                        )
+                    ).strip()
+                elif not assistant_message:
+                    assistant_message = (
+                        "I have the trip details. The earlier request is still on "
+                        "hold; you can continue without it or change it."
+                    )
         return ConversationTurnResponse(
             session_id=session_id,
             state=session.state,
@@ -695,6 +886,79 @@ class TripSessionService:
             ],
             deferred_requests=list(session.deferred),
         )
+
+    @staticmethod
+    def _acknowledge(
+        previous: TripRequestDraft | None, current: TripRequestDraft
+    ) -> list[str]:
+        if previous is None:
+            return []
+        old_you, old_companion = previous.travelers
+        you, companion = current.travelers
+        name = companion.display_name or "your companion"
+        messages = []
+        if (
+            current.destination_city
+            and current.destination_city != previous.destination_city
+        ):
+            messages.append(f"I'll look at flights to {current.destination_city}.")
+        elif (
+            current.destination_region
+            and current.destination_region != previous.destination_region
+        ):
+            region = current.destination_region.replace("_", " ").title()
+            messages.append(f"Got it — I'll look for {region} destinations.")
+        if (
+            companion.display_name
+            and companion.display_name != old_companion.display_name
+        ):
+            messages.append(f"Got it — you're planning with {companion.display_name}.")
+        if (you.origin, companion.origin) != (
+            old_you.origin,
+            old_companion.origin,
+        ):
+            if you.origin and companion.origin:
+                messages.append(
+                    f"I have you leaving from {you.origin} and {name} from "
+                    f"{companion.origin}."
+                )
+            else:
+                messages.append("I've saved the departure city you gave me.")
+        if (you.budget_usd, companion.budget_usd) != (
+            old_you.budget_usd,
+            old_companion.budget_usd,
+        ):
+            if (
+                you.budget_usd is not None
+                and companion.budget_usd is not None
+                and you.budget_usd != old_you.budget_usd
+                and companion.budget_usd != old_companion.budget_usd
+            ):
+                messages.append(
+                    f"I've saved your {_usd(you.budget_usd)} flight budget and "
+                    f"{name}'s {_usd(companion.budget_usd)} budget."
+                )
+            elif you.budget_usd is not None and you.budget_usd != old_you.budget_usd:
+                messages.append(
+                    f"I've saved your {_usd(you.budget_usd)} flight budget."
+                )
+            elif (
+                companion.budget_usd is not None
+                and companion.budget_usd != old_companion.budget_usd
+            ):
+                messages.append(
+                    f"I've saved {name}'s {_usd(companion.budget_usd)} flight budget."
+                )
+        if (current.start_date, current.end_date) != (
+            previous.start_date,
+            previous.end_date,
+        ) and not (
+            current.start_date
+            and current.end_date
+            and not 3 <= (current.end_date - current.start_date).days + 1 <= 7
+        ):
+            messages.append("I have your travel dates.")
+        return messages
 
     def _build_trip_request(self, draft: TripRequestDraft) -> TripRequest:
         """Convert a reviewable draft into the canonical deterministic request."""
@@ -720,6 +984,8 @@ class TripSessionService:
                 travelers=travelers,
                 start_date=draft.start_date,
                 end_date=draft.end_date,
+                destination_region=draft.destination_region,
+                destination_city=draft.destination_city,
             )
         except (
             OriginResolutionError,

@@ -27,6 +27,13 @@ from travel_ai.routers import trip_sessions as session_routes
 from travel_ai.routers.trip_sessions import get_trip_session_service
 from travel_ai.schemas.flights import FlightSearchQuery
 from travel_ai.schemas.locations import LocationSearchQuery
+from travel_ai.schemas.trip import TripRequest
+from travel_ai.services.ai_tracing import get_trace
+from travel_ai.services.live_origin_resolution import (
+    SQLiteLocationStore,
+    StoredOriginAirportProvider,
+)
+from travel_ai.services.recommendation_service import RecommendationService
 
 EVALUATED_AT = datetime(2099, 6, 1, 12, tzinfo=UTC)
 
@@ -152,6 +159,7 @@ def test_duffel_test_flights_reach_recommendation_and_session_results(
         if request.url.path == "/places/suggestions":
             name = request.url.params["query"]
             code = {"Boston": "BOS", "New York": "JFK"}[name]
+            city_code = {"Boston": "BOS", "New York": "NYC"}[name]
             airport = {
                 "id": f"arp_{code.lower()}_us",
                 "type": "airport",
@@ -172,6 +180,7 @@ def test_duffel_test_flights_reach_recommendation_and_session_results(
                             "id": f"cit_{code.lower()}_us",
                             "type": "city",
                             "name": name,
+                            "iata_code": city_code,
                             "airports": [airport],
                         }
                     ]
@@ -186,11 +195,12 @@ def test_duffel_test_flights_reach_recommendation_and_session_results(
         origin, destination = outbound["origin"], outbound["destination"]
         assert origin != destination
         searches.append((origin, destination))
-        if destination != "ORD" or origin not in {"BOS", "JFK"}:
+        if destination != "CHI" or origin not in {"BOS", "NYC"}:
             return httpx.Response(200, json={"data": {"offers": []}})
-        offer = raw_offer(offer_id=f"off_test_{origin}")
-        offer["slices"][0]["segments"][0]["origin"]["iata_code"] = origin
-        offer["slices"][1]["segments"][0]["destination"]["iata_code"] = origin
+        actual_origin = "JFK" if origin == "NYC" else origin
+        offer = raw_offer(offer_id=f"off_test_{actual_origin}")
+        offer["slices"][0]["segments"][0]["origin"]["iata_code"] = actual_origin
+        offer["slices"][1]["segments"][0]["destination"]["iata_code"] = actual_origin
         return httpx.Response(200, json={"data": {"offers": [offer]}})
 
     monkeypatch.setenv("FLIGHT_PROVIDER", "duffel")
@@ -296,8 +306,8 @@ def test_duffel_test_flights_reach_recommendation_and_session_results(
         assert failed.status_code == 503
         assert failed.json()["detail"]["code"] == "recommendation_provider_unavailable"
         assert "recommendations" not in failed.json()
-    assert ("BOS", "ORD") in searches
-    assert ("JFK", "ORD") in searches
+    assert ("BOS", "CHI") in searches
+    assert ("NYC", "CHI") in searches
 
 
 def test_place_search_expands_city_airports_and_deduplicates_results() -> None:
@@ -465,6 +475,134 @@ def test_search_expands_airport_pairs_and_deduplicates_provider_ids() -> None:
     assert len(offers) == 1
 
 
+def test_city_search_uses_one_request_and_keeps_approved_airports() -> None:
+    requests = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content)["data"]["slices"][0])
+        outside = raw_offer(offer_id="off_outside")
+        outside["slices"][0]["segments"][0]["destination"]["iata_code"] = "DAL"
+        outside["slices"][1]["segments"][0]["origin"]["iata_code"] = "DAL"
+        open_jaw = raw_offer(offer_id="off_open_jaw")
+        open_jaw["slices"][1]["segments"][0]["destination"]["iata_code"] = "PSM"
+        return httpx.Response(
+            201, json={"data": {"offers": [raw_offer(), outside, open_jaw]}}
+        )
+
+    query = FlightSearchQuery.model_validate(
+        {
+            **search_query(
+                origin_airport_codes=["BOS", "PSM"],
+                destination_airport_codes=["ORD", "MDW"],
+            ).model_dump(),
+            "origin_city_code": "BOS",
+            "destination_city_code": "CHI",
+        }
+    )
+    offers = provider_with_handler(httpx.MockTransport(handle)).search(query)
+
+    assert len(requests) == 1
+    assert (requests[0]["origin"], requests[0]["destination"]) == ("BOS", "CHI")
+    assert [offer.provider_offer_id for offer in offers] == ["off_test_123"]
+
+
+def test_airport_search_keeps_valid_offers_when_return_airport_differs() -> None:
+    mismatched = raw_offer(offer_id="off_mismatched")
+    mismatched["slices"][1]["segments"][0]["origin"]["iata_code"] = "MDW"
+    provider = provider_with_handler(
+        httpx.MockTransport(
+            lambda _: httpx.Response(
+                201, json={"data": {"offers": [mismatched, raw_offer()]}}
+            )
+        )
+    )
+
+    assert [offer.provider_offer_id for offer in provider.search(search_query())] == [
+        "off_test_123"
+    ]
+
+
+def test_recommendation_retries_resolved_airports_after_city_offers_fail_limits(
+    tmp_path: Path,
+) -> None:
+    routes = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        outbound = json.loads(request.content)["data"]["slices"][0]
+        route = (outbound["origin"], outbound["destination"])
+        routes.append(route)
+        offers = []
+        if route in {("DFW", "MIA"), ("CHI", "MIA"), ("ORD", "MIA")}:
+            origin = "ORD" if route[0] == "CHI" else route[0]
+            offer = raw_offer(
+                offer_id=f"off_{route[0].lower()}",
+                amount="2100.00" if route[0] == "CHI" else "324.00",
+            )
+            outbound, inbound = (item["segments"][0] for item in offer["slices"])
+            outbound["origin"] = inbound["destination"] = {
+                "iata_code": origin,
+                "time_zone": "America/Chicago",
+            }
+            outbound["destination"] = inbound["origin"] = {
+                "iata_code": "MIA",
+                "time_zone": "America/New_York",
+            }
+            outbound["arriving_at"] = "2099-06-10T11:30:00"
+            offers.append(offer)
+        return httpx.Response(201, json={"data": {"offers": offers}})
+
+    store = SQLiteLocationStore(tmp_path / "locations.sqlite3")
+    travelers = []
+    for traveler_id, name, city_code, airport_codes, budget in (
+        ("a", "Dallas", "DFW", ["DAL", "DFW"], 800),
+        ("b", "Chicago", "CHI", ["MDW", "ORD"], 2000),
+    ):
+        origin_id = store.save(
+            provider_place_id=f"cit_{city_code.lower()}",
+            display_name=name,
+            iata_city_code=city_code,
+            airport_choice="",
+            airport_codes=airport_codes,
+        )
+        travelers.append(
+            {
+                "traveler_id": traveler_id,
+                "origin_id": origin_id,
+                "budget_usd": budget,
+                "max_one_way_travel_minutes": 600,
+            }
+        )
+    service = RecommendationService(
+        flight_provider=provider_with_handler(httpx.MockTransport(handle)),
+        origin_provider=StoredOriginAirportProvider(store),
+        clock=lambda: EVALUATED_AT,
+    )
+    result = service.get_recommendations(
+        TripRequest.model_validate(
+            {
+                "start_date": "2099-06-10",
+                "end_date": "2099-06-14",
+                "destination_city": "Miami",
+                "travelers": travelers,
+            }
+        )
+    )
+
+    assert routes == [
+        ("DFW", "MIA"),
+        ("CHI", "MIA"),
+        ("MDW", "MIA"),
+        ("MDW", "FLL"),
+        ("ORD", "MIA"),
+        ("ORD", "FLL"),
+    ]
+    assert [item.destination.name for item in result.recommendations] == ["Miami"]
+    chicago_options = result.recommendations[0].flight_options_by_traveler[1].options
+    assert [option.outbound.origin_airport_code for option in chicago_options] == [
+        "ORD"
+    ]
+
+
 def test_search_applies_offer_limit_with_lowest_price_first() -> None:
     """A one-offer bound retains the deterministic lowest-price winner."""
 
@@ -564,6 +702,68 @@ def test_client_translates_timeout_without_exposing_token() -> None:
         provider.search(search_query())
 
     assert "duffel_test" not in str(captured.value)
+
+
+@pytest.mark.parametrize(
+    ("upstream_status", "reason", "message"),
+    [
+        (422, "duffel_rejected", "Duffel rejected the flight search."),
+        (503, "duffel_unavailable", "Duffel returned a service error."),
+        (201, "waypoint_unusable_duffel_response", "Waypoint couldn’t use"),
+        (None, "duffel_request_timeout", "Duffel took too long"),
+    ],
+)
+def test_flight_failure_exposes_safe_correlated_diagnostics(
+    upstream_status, reason, message, caplog
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if upstream_status is None:
+            raise httpx.ReadTimeout("private provider detail", request=request)
+        return httpx.Response(
+            upstream_status, json={"private_details": "private provider detail"}
+        )
+
+    app = create_app()
+    service = RecommendationService(
+        flight_provider=provider_with_handler(httpx.MockTransport(handle)),
+    )
+    app.dependency_overrides[recommendation_routes.get_recommendation_service] = (
+        lambda: service
+    )
+    trip = {
+        "start_date": "2099-06-10",
+        "end_date": "2099-06-14",
+        "destination_city": "Seattle",
+        "travelers": [
+            {
+                "traveler_id": traveler,
+                "origin_id": origin,
+                "budget_usd": 500,
+                "max_one_way_travel_minutes": 600,
+            }
+            for traveler, origin in (("a", "boston_ma"), ("b", "new_york_ny"))
+        ],
+    }
+    with TestClient(app) as client:
+        failed = client.post("/recommendations", json=trip)
+
+    assert failed.status_code == 503
+    assert message in failed.json()["detail"]["message"]
+    trace_id = failed.headers["X-Trace-ID"]
+    event = next(
+        stage
+        for stage in get_trace(trace_id)["stages"]
+        if stage["stage"] == "recommendation_failure"
+    )
+    expected_status = upstream_status if upstream_status in (422, 503) else None
+    assert (event["reason"], event["destination_id"], event["upstream_status"]) == (
+        reason,
+        "seattle_wa",
+        expected_status,
+    )
+    assert f"trace_id={trace_id} reason={reason} destination=seattle_wa" in caplog.text
+    assert f"duffel_http_status={expected_status or '-'}" in caplog.text
+    assert "private provider detail" not in caplog.text + failed.text
 
 
 @pytest.mark.parametrize(

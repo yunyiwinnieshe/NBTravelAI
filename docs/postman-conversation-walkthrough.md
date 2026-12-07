@@ -76,14 +76,14 @@ Install the Postman CLI if needed (`npm install -g postman-cli`). Then run:
 mkdir -p evals/conversations/runs/my-next-run
 postman collection run 'postman/collections/Planning conversations' \
   -e 'postman/environments/Travel AI local.environment.yaml' \
-  --no-report-events --timeout-request 40000 \
+  --no-report-events --timeout-request 130000 \
   > evals/conversations/runs/my-next-run/postman-console.txt 2>&1
 ```
 
 Check the exit status and summary: exit code 1 indicates a failure; do not hide
 it. The first experiment found a failing case; the post-fix run passed. Use a fresh directory
-for each run so earlier results are retained. The API's caller deadline is 30
-seconds; Postman's request timeout is 40 seconds to allow the API to respond.
+for each run so earlier results are retained. Recommendation requests have up
+to 120 seconds. Postman's 130-second request timeout gives the API time to respond.
 
 For a targeted diagnostic that includes synthetic API response bodies:
 
@@ -91,7 +91,7 @@ For a targeted diagnostic that includes synthetic API response bodies:
 postman collection run 'postman/collections/Planning conversations' \
   -i '09_missing_year' \
   -e 'postman/environments/Travel AI local.environment.yaml' \
-  --env-var record_responses=true --no-report-events --timeout-request 40000
+  --env-var record_responses=true --no-report-events --timeout-request 130000
 ```
 
 Full response recording is opt-in. Do not use real traveler messages in reports

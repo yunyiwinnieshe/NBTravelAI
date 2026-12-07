@@ -10,6 +10,11 @@ selection, and customer-facing flight options
 The destination candidate pool and the origin resolver serve different
 purposes. The candidate pool restricts which cities Travel AI may recommend.
 A traveler's origin does not need to be in that pool.
+The live demo accepts an unambiguous U.S. city name such as San Francisco or
+San Diego when Duffel Places and the airport reference can verify it. If a city
+name has multiple plausible matches, the planner asks for the state. An East
+Coast or West Coast destination request filters the curated candidate pool;
+it does not expand the pool to every city Duffel can search.
 
 The LLM may extract a place name from the conversation, but it must not invent
 airport codes or coordinates. A deterministic location resolver performs that
@@ -138,10 +143,12 @@ there are at most `3 × 3 = 9` origin/destination airport pairs per traveler and
 For live V1 searches, prefer one Duffel offer request using the unambiguous
 origin and destination metropolitan city codes when both are available. The
 adapter normalizes the actual airports returned and discards offers outside the
-approved airport groups. Fall back to explicit airport-pair searches when a
-city code is unavailable, the traveler selected an exact airport, or the
-city-code search returns no approved offers. This optimization does not change
-the internal `FlightOffer` contract.
+approved airport groups or with different outbound and return airports. Fall
+back to explicit airport-pair searches when a city code is unavailable, the
+traveler selected an exact airport, or no city-search offer meets the traveler's
+limits. In the last case, Waypoint uses the approved airport lists, skips the
+route already requested, and checks the recommendation deadline before each
+additional search.
 
 Each provider result is normalized into a provider-independent `FlightOffer`.
 Travel AI retains both nonstop and connecting offers. Searching only nonstop

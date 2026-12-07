@@ -101,6 +101,57 @@ def test_empty_message_result_is_noop_not_a_copy_of_draft(draft):
     }
 
 
+def test_friend_name_does_not_turn_the_speaker_into_traveler_a_label():
+    current = TripRequestDraft(
+        travelers=[
+            TravelerPreferencesDraft(traveler_id="traveler_a"),
+            TravelerPreferencesDraft(traveler_id="traveler_b"),
+        ]
+    )
+    result = run(
+        current,
+        body(
+            [op("travelers.traveler_b.display_name", "Ivy", evidence="my friend Ivy")]
+        ),
+        message="I want to travel with my friend Ivy",
+    )
+    assert result.draft.travelers[0].display_name is None
+    assert result.draft.travelers[1].display_name == "Ivy"
+    questions = {
+        issue.field_path: issue.clarification_question
+        for issue in result.missing_fields
+    }
+    assert questions["travelers.traveler_a.origin"] == "Where are you leaving from?"
+    assert questions["travelers.traveler_b.origin"] == "Where is Ivy leaving from?"
+
+
+def test_east_coast_is_saved_as_a_destination_region(draft):
+    result = run(
+        draft,
+        body([op("destination_region", "east_coast", evidence="somewhere east coast")]),
+        message="My friend and I are thinking about going somewhere east coast.",
+    )
+    assert result.draft.destination_region == "east_coast"
+    assert not result.unsupported_requests
+
+    current = draft.model_copy(update={"destination_region": "east_coast"})
+    cleared = run(
+        current,
+        body(
+            [
+                op(
+                    "destination_region",
+                    None,
+                    action="remove",
+                    evidence="any region is fine",
+                )
+            ]
+        ),
+        message="any region is fine.",
+    )
+    assert cleared.draft.destination_region is None
+
+
 @pytest.mark.parametrize(
     ("action", "value", "expected"),
     [
@@ -292,13 +343,10 @@ def test_unsafe_structure_or_missing_evidence_fails(draft, reply):
     ("start", "end"),
     [
         ("2026-01-01", "2026-01-05"),
-        ("2026-10-15", "2026-10-13"),
-        ("2026-10-09", "2026-10-25"),
-        ("2026-10-09", "2026-10-09"),
         ("2026-99-01", "not a date"),
     ],
 )
-def test_invalid_dates_do_not_drop_valid_budget(draft, start, end):
+def test_unreadable_or_past_dates_do_not_drop_valid_budget(draft, start, end):
     result = run(
         draft,
         body(
@@ -314,10 +362,10 @@ def test_invalid_dates_do_not_drop_valid_budget(draft, start, end):
     assert result.missing_fields
 
 
-def test_date_edit_is_checked_against_existing_other_date(draft):
+def test_out_of_range_date_edit_reaches_session_for_clear_clarification(draft):
     result = run(draft, body([op("start_date", "2026-10-14")]))
-    assert "start_date" not in result.draft.model_fields_set
-    assert result.missing_fields[0].reason == "invalid"
+    assert str(result.draft.start_date) == "2026-10-14"
+    assert not result.missing_fields
 
 
 def test_missing_fields_are_computed_without_filling_draft():
@@ -358,7 +406,9 @@ def test_request_contract_and_reference_clock(draft):
         }
         assert data["timezone"] == "America/Los_Angeles"
         assert data["user_message"] == MESSAGE
-        assert data["current_draft"] == draft.model_dump(mode="json")
+        assert data["current_draft"] == draft.model_dump(
+            mode="json", exclude={"travelers": {"__all__": {"origin_id"}}}
+        )
 
     run(draft, body(), inspect=inspect)
 
@@ -479,6 +529,12 @@ def test_missing_key_fails_before_network(monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     with pytest.raises(DeepSeekConfigurationError, match="DEEPSEEK_API_KEY"):
         DeepSeekPreferenceExtractor()
+
+
+@pytest.mark.parametrize("key", ["x" * 47 + "、", "sk-test token"])
+def test_invalid_key_character_fails_before_network(key):
+    with pytest.raises(DeepSeekConfigurationError, match="DEEPSEEK_API_KEY"):
+        DeepSeekSettings(api_key=key)
 
 
 def test_bad_input_rejected_before_network(draft):
@@ -728,3 +784,30 @@ def test_duplicate_name_clarification_leaves_both_travelers_unchanged(draft):
     assert result.status == "needs_clarification"
     assert all(t.model_fields_set == {"traveler_id"} for t in result.draft.travelers)
     assert len(result.missing_fields) == 2
+
+
+def test_explicit_east_coast_is_saved_even_if_model_calls_it_unsupported(draft):
+    message = "We want to go somewhere East Coast for four days."
+    result = run(
+        draft,
+        body(
+            unsupported_requests=[
+                {
+                    "user_text": message,
+                    "explanation": "Destination choice is outside this demo.",
+                }
+            ]
+        ),
+        message=message,
+    )
+    assert result.draft.destination_region == "east_coast"
+    assert result.unsupported_requests == []
+
+
+def test_departing_from_east_coast_does_not_set_destination_region(draft):
+    result = run(
+        draft,
+        body(),
+        message="We are leaving from the East Coast to go to San Francisco.",
+    )
+    assert "destination_region" not in result.draft.model_fields_set

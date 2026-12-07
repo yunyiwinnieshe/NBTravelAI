@@ -50,8 +50,8 @@ class TravelerPreferencesDraft(BaseModel):
     def display_label(self) -> str:
         """Use a friendly fallback without making a name mandatory."""
         return self.display_name or {
-            "traveler_a": "Traveler A",
-            "traveler_b": "Traveler B",
+            "traveler_a": "You",
+            "traveler_b": "Your companion",
         }.get(self.traveler_id, self.traveler_id)
 
 
@@ -63,6 +63,8 @@ class TripRequestDraft(BaseModel):
     travelers: list[TravelerPreferencesDraft] = Field(default_factory=list)
     start_date: date | None = None
     end_date: date | None = None
+    destination_region: Literal["east_coast", "west_coast"] | None = None
+    destination_city: str | None = Field(default=None, min_length=1, max_length=120)
 
 
 class PendingQuestion(BaseModel):

@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from travel_ai.schemas.sessions import (
     ConversationState,
     ConversationTurnResponse,
+    PendingQuestion,
     TripRequestDraft,
     UnsupportedRequestNotice,
 )
@@ -52,6 +53,7 @@ class PlanningSessionRecord(BaseModel):
     )
     deferred: list[str] = Field(default_factory=list, max_length=100)
     question_context: dict[str, str] = Field(default_factory=dict, max_length=100)
+    model_question: PendingQuestion | None = None
 
     @field_validator("created_at", "updated_at")
     @classmethod

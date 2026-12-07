@@ -37,6 +37,7 @@ def flight_option(
             "duration_minutes": 300,
             "connection_count": 0,
             "carrier_codes": ["ZZ"],
+            "flight_numbers": ["ZZ201"],
         },
         "return_flight": {
             "origin_airport_code": "ORD",
@@ -46,6 +47,7 @@ def flight_option(
             "duration_minutes": 300,
             "connection_count": 0,
             "carrier_codes": ["ZZ"],
+            "flight_numbers": ["ZZ202"],
         },
         "total_travel_minutes": 600,
         "total_connections": 0,

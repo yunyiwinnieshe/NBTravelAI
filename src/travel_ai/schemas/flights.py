@@ -23,6 +23,8 @@ class FlightSearchQuery(BaseModel):
     destination_id: str = Field(min_length=2, max_length=120, pattern=r"^[a-z0-9_]+$")
     origin_airport_codes: list[str] = Field(min_length=1, max_length=3)
     destination_airport_codes: list[str] = Field(min_length=1, max_length=3)
+    origin_city_code: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+    destination_city_code: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     departure_date: date
     return_date: date
     cabin_class: CabinClass = CabinClass.ECONOMY

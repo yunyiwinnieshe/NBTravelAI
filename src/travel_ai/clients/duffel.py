@@ -13,6 +13,10 @@ from travel_ai.schemas.flights import CabinClass
 class DuffelError(RuntimeError):
     """Base error for controlled Duffel integration failures."""
 
+    def __init__(self, message: str, *, http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+
 
 class DuffelConfigurationError(DuffelError):
     """Raised when required Duffel configuration is unavailable or invalid."""
@@ -28,6 +32,10 @@ class DuffelRateLimitError(DuffelError):
 
 class DuffelApiError(DuffelError):
     """Raised for transport failures and other unsuccessful Duffel responses."""
+
+
+class DuffelTimeoutError(DuffelApiError):
+    """The connection to Duffel exceeded its per-request timeout."""
 
 
 class DuffelResponseError(DuffelError):
@@ -186,7 +194,7 @@ class DuffelClient:
                 json=payload,
             )
         except httpx.TimeoutException as error:
-            raise DuffelApiError("Duffel flight search timed out") from error
+            raise DuffelTimeoutError("Duffel flight search timed out") from error
         except httpx.RequestError as error:
             raise DuffelApiError(
                 "Duffel flight search could not be completed"
@@ -200,15 +208,18 @@ class DuffelClient:
         request_id = response.headers.get("x-request-id", "unknown")
         if response.status_code in {401, 403}:
             raise DuffelAuthenticationError(
-                f"Duffel authentication failed; request_id={request_id}"
+                f"Duffel authentication failed; request_id={request_id}",
+                http_status=response.status_code,
             )
         if response.status_code == 429:
             raise DuffelRateLimitError(
-                f"Duffel rate limit exceeded; request_id={request_id}"
+                f"Duffel rate limit exceeded; request_id={request_id}",
+                http_status=response.status_code,
             )
         if response.is_error:
             raise DuffelApiError(
-                f"Duffel returned HTTP {response.status_code}; request_id={request_id}"
+                f"Duffel returned HTTP {response.status_code}; request_id={request_id}",
+                http_status=response.status_code,
             )
 
         try:

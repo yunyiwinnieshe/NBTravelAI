@@ -1,12 +1,16 @@
 """FastAPI application entry point."""
 
+import logging
+import os
 import sqlite3
 from contextlib import asynccontextmanager
+from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 
 from travel_ai.clients.duffel import DuffelConfigurationError, DuffelError
 from travel_ai.routers import (
@@ -16,7 +20,12 @@ from travel_ai.routers import (
     recommendations,
     trip_sessions,
 )
-from travel_ai.services.ai_tracing import begin_trace, end_trace, record_stage
+from travel_ai.services.ai_tracing import (
+    begin_trace,
+    current_trace_id,
+    end_trace,
+    record_stage,
+)
 from travel_ai.services.deepseek_preference_extraction import (
     DeepSeekConfigurationError,
     DeepSeekExtractionError,
@@ -24,6 +33,18 @@ from travel_ai.services.deepseek_preference_extraction import (
 )
 from travel_ai.services.planning_session_repository import PlanningSessionDataError
 from travel_ai.services.recommendation_service import RecommendationProviderError
+
+logger = logging.getLogger(__name__)
+_FLIGHT_ERROR_MESSAGES = {
+    "duffel_rejected": "Duffel rejected the flight search.",
+    "duffel_unavailable": "Duffel returned a service error.",
+    "duffel_request_timeout": "Duffel took too long to respond.",
+    "duffel_unreachable": "Waypoint couldn’t reach Duffel.",
+    "waypoint_unusable_duffel_response": "Waypoint couldn’t use Duffel’s flight data.",
+    "waypoint_deadline": "Waypoint ran out of time while searching for flights.",
+    "waypoint_busy": "Waypoint is busy with other flight searches.",
+    "waypoint_origin_lookup_failed": "Waypoint couldn’t load the departure airports.",
+}
 
 
 @asynccontextmanager
@@ -90,6 +111,34 @@ def create_app() -> FastAPI:
     async def extraction_error(request: Request, error: DeepSeekExtractionError):
         configuration = isinstance(error, DeepSeekConfigurationError)
         invalid_output = isinstance(error, DeepSeekResponseError)
+        reason = error.reason or type(error).__name__
+        logger.warning(
+            "trip_extraction_failed trace_id=%s reason=%s deepseek_http_status=%s",
+            current_trace_id(),
+            reason,
+            error.upstream_status if error.upstream_status is not None else "-",
+        )
+        record_stage(
+            "extraction_failure",
+            perf_counter(),
+            "error",
+            reason=reason,
+            upstream_status=error.upstream_status,
+        )
+        if configuration:
+            message = (
+                "Trip processing is not configured correctly. "
+                "Restart the demo and check the DeepSeek API key."
+            )
+        else:
+            problem = (
+                "Waypoint couldn’t verify DeepSeek’s reply. "
+                if invalid_output
+                else "DeepSeek is temporarily unavailable. "
+            )
+            message = problem + (
+                "Your trip details are unchanged. Try again or switch to Guided form."
+            )
         return JSONResponse(
             status_code=503 if configuration or not invalid_output else 502,
             content={
@@ -101,18 +150,7 @@ def create_app() -> FastAPI:
                         if invalid_output
                         else "extraction_unavailable"
                     ),
-                    "message": (
-                        (
-                            "Trip processing is not configured correctly. "
-                            "Please contact support."
-                        )
-                        if configuration
-                        else (
-                            "DeepSeek couldn't process your message. "
-                            "No trip details were changed by this message. "
-                            "Please try again or enter your trip details directly."
-                        )
-                    ),
+                    "message": message,
                     "retryable": not configuration,
                 }
             },
@@ -159,6 +197,26 @@ def create_app() -> FastAPI:
         request: Request, error: RecommendationProviderError
     ):
         unavailable = not error.retryable
+        if not unavailable:
+            logger.warning(
+                "flight_search_failed trace_id=%s reason=%s destination=%s "
+                "duffel_http_status=%s",
+                current_trace_id(),
+                error.reason,
+                error.destination_id or "-",
+                error.upstream_status if error.upstream_status is not None else "-",
+            )
+            record_stage(
+                "recommendation_failure",
+                perf_counter(),
+                "error",
+                reason=error.reason,
+                destination_id=error.destination_id,
+                upstream_status=error.upstream_status,
+            )
+        message = _FLIGHT_ERROR_MESSAGES.get(
+            error.reason, "Waypoint couldn’t complete the flight search."
+        )
         return JSONResponse(
             status_code=503,
             content={
@@ -169,8 +227,7 @@ def create_app() -> FastAPI:
                     "message": (
                         "Live flight results are not available yet."
                         if unavailable
-                        else "Flight information is temporarily unavailable. "
-                        "Please try again. No flight prices were returned."
+                        else f"{message} Please try again."
                     ),
                     "retryable": error.retryable,
                 }
@@ -198,6 +255,25 @@ def create_app() -> FastAPI:
     app.include_router(trip_sessions.router)
     app.include_router(activities.router)
     app.include_router(observability.router)
+
+    @app.get("/demo-config", tags=["demo"])
+    def demo_config() -> dict[str, bool]:
+        """Expose only whether the real demo services are configured."""
+        return {
+            "ready": (
+                os.getenv("FLIGHT_PROVIDER", "fixture").strip().lower() == "duffel"
+                and os.getenv("ORIGIN_RESOLUTION_PROVIDER", "fixture").strip().lower()
+                == "duffel"
+            ),
+            "chat_enabled": os.getenv("EXTRACTION_PROVIDER", "fixture").strip().lower()
+            == "deepseek",
+        }
+
+    app.mount(
+        "/demo",
+        StaticFiles(directory=Path(__file__).parent / "web", html=True),
+        name="demo",
+    )
 
     return app
 

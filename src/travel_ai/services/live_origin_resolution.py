@@ -258,6 +258,16 @@ class SQLiteLocationStore:
             ).fetchone()
         return json.loads(row[0]) if row else None
 
+    def get_city_code(self, location_id: str) -> str | None:
+        """Use a metro code only when the traveler selected the city."""
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT iata_city_code, airport_choice FROM locations "
+                "WHERE location_id = ?",
+                (location_id,),
+            ).fetchone()
+        return row[0] if row and not row[1] else None
+
 
 class StoredOriginAirportProvider(OriginAirportProvider):
     """Read airports previously verified by Duffel Places from the registry."""
@@ -269,7 +279,11 @@ class StoredOriginAirportProvider(OriginAirportProvider):
         codes = self.location_store.get_airports(origin_id)
         if not codes:
             raise OriginResolutionError("departure location is not in the registry")
-        return OriginAirportMapping(origin_id=origin_id, airport_codes=codes)
+        return OriginAirportMapping(
+            origin_id=origin_id,
+            airport_codes=codes,
+            city_code=self.location_store.get_city_code(origin_id),
+        )
 
 
 class DuffelOriginResolver:
@@ -339,9 +353,51 @@ class DuffelOriginResolver:
                     choices,
                     airport_choice=choices[0].iata_code if len(choices) == 1 else "",
                 )
+            city_choices = [
+                place
+                for place in places
+                if place.place_type == "city"
+                and place.name.casefold() == origin.strip().casefold()
+                and place.country_code == "US"
+            ]
+            if city_choices:
+                if len(city_choices) > 1:
+                    raise OriginResolutionError(f"Which state is {origin.strip()} in?")
+                return self._save_choice(city_choices, airport_choice="")
+            matching_airports = [
+                place
+                for place in places
+                if place.place_type == "airport"
+                and (place.city_name or "").casefold() == origin.strip().casefold()
+                and (reference := self.references_by_code.get(place.iata_code))
+                is not None
+                and reference.iso_region.startswith("US-")
+            ]
+            states = {
+                self.references_by_code[place.iata_code].iso_region
+                for place in matching_airports
+            }
+            if len(states) == 1:
+                state = states.pop()
+                first = matching_airports[0]
+                city_choice = PlaceSuggestion(
+                    provider_place_id=f"city-group:{state}:{origin.strip().casefold()}",
+                    place_type="city",
+                    name=origin.strip(),
+                    iata_code=first.iata_code,
+                    country_code="US",
+                    latitude=first.latitude,
+                    longitude=first.longitude,
+                    airports=[
+                        airport
+                        for place in matching_airports
+                        for airport in place.airports
+                    ],
+                )
+                return self._save_choice([city_choice], airport_choice="")
             raise OriginResolutionError(
-                "Which US city and state, or exact airport name or IATA code, "
-                "do you mean?"
+                "Which US city and state do you mean? You can also use an exact "
+                "airport name or IATA code."
             )
         city = city_match.group("city").strip()
         state_text = city_match.group("state").strip()

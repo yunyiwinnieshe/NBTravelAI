@@ -1,8 +1,8 @@
 # DeepSeek planning sessions
 
-Planning sessions now select extraction through configuration. DeepSeek interprets
-messages; application code validates and saves sparse updates. The deterministic
-recommendation service is unchanged and runs only after explicit confirmation.
+Planning sessions select extraction through configuration. DeepSeek proposes trip
+edits and writes the next chat reply in the same call. Application code validates
+and saves the edits. Recommendations run only after explicit confirmation.
 
 ## Run locally
 
@@ -152,10 +152,13 @@ retention, access control, and restore testing are deployment responsibilities.
 
 - Valid mentioned fields update the draft; unrelated saved values and assigned
   traveler IDs stay intact. Ambiguous or invalid values trigger clarification.
-- Replies include up to three pending field questions, prioritizing required
-  information. DeepSeek receives those questions and their original source
-  messages, when available, so short replies can be interpreted in context.
-  A short answer that could apply to multiple travelers must be clarified.
+- A normal chat reply uses DeepSeek's wording in full when its question targets
+  an unresolved field or it invites review of a complete draft. DeepSeek receives
+  the displayed question and its source message on the next turn, so it can
+  interpret short answers in context.
+- The app supplies the reply for validation problems or when the model's reply
+  is missing or incompatible with the saved draft. Malformed wording does not
+  discard otherwise valid edits. The review screen reads from the saved draft.
 - Unsupported requests are displayed and retained. The reply includes up to two
   field questions alongside the unsupported-request acknowledgement prompt.
 - `{"action":"continue_without_unsupported"}` acknowledges all current notices.
@@ -163,7 +166,9 @@ retention, access control, and restore testing are deployment responsibilities.
   validated IDs and evidence from the current message. Deferred requests appear
   in the review summary. A supported correction can resolve a field notice.
 - Continuing without unsupported requests does not confirm the trip. Only
-  `{"action":"confirm"}` starts recommendations. Ordinary text never confirms.
+  `{"action":"confirm"}` starts recommendations. After chat shows the saved trip
+  for review and asks whether to search, a standalone “yes” sends that same
+  confirmation action. During clarification, it stays a chat message.
 - Corrections require another review and confirmation. Repeating confirmation
   on an unchanged request returns the cached recommendation result.
 

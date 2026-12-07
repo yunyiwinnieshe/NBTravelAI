@@ -12,7 +12,7 @@ itinerary for a destination the travelers select.
 ## At a glance
 
 - **Live model evaluation:** [30/30 cases and 78/78 steps passed](evals/session_runs/live/live-control-guard-v3/summary.md) in a saved DeepSeek run. The [offline suite](evals/session_runs/offline/runner-offline-v4/summary.md) also passed 78/78 steps with mocked responses.
-- **Try it:** Run the [local API](#run-the-api-locally) and open its interactive `/docs` page. A public demo URL is not currently configured.
+- **Try it:** Run the [local browser demo](#run-the-browser-demo) or open the API's interactive `/docs` page. A public demo URL is not currently configured.
 - **Architecture:** Natural language → validated preferences → fixture or provider flight data → deterministic constraints and ranking → explainable recommendations. The v2 prototype adds activity retrieval → itinerary draft → deterministic verifier → bounded revision loop.
 
 The v2 **agent loop** is implemented as a provider-neutral draft/revise callback in `run_itinerary_agent_loop`; a live itinerary model and current activity provider are not yet connected. The current catalog is illustrative fixture data, including opening-day assumptions.
@@ -96,9 +96,33 @@ python -m ruff check .
 python -m pytest
 ```
 
+## Run the browser demo
+
+Install the dependencies above, then run `./start-demo.command` in a terminal.
+On macOS, run `./save-demo-keys.command` once to save a Duffel **test** token and
+a DeepSeek API key in Keychain. Run it again to replace the saved keys. The
+launcher uses exported `DUFFEL_ACCESS_TOKEN` and `DEEPSEEK_API_KEY`
+first, then Keychain, and prompts privately for any key still missing. It starts
+the local server on the first free port from 8000 through 8009 and opens the URL.
+Keep the terminal open while using the demo.
+
+The browser uses `POST /trip-sessions` for chat or a new form session, `PUT
+/trip-sessions/{session_id}/draft` for form edits, and a separate `confirm`
+action for the recommendation search. It displays the resulting ranked cities,
+scores, and grounded explanations. If extraction fails, switch to the form;
+the failed message does not change the saved draft. If the explanation fails,
+the score and flight comparisons remain visible. A provider failure shows an
+error without substituting saved example flights. Duffel test-mode schedules
+and prices are demonstration data, not current bookable quotes.
+The candidate city list and preference profiles still come from versioned local
+data; replacing those would require a separate data source integration.
+
 ## DeepSeek extraction and planning sessions
 
-The DeepSeek adapter converts messages into validated sparse trip updates. Set
+DeepSeek proposes trip edits and writes a short chat reply in the same call.
+The backend applies validated edits and uses a built-in reply for validation
+problems or when the model's wording does not match the validated state. The
+traveler can open the review screen from chat and confirm before any search. Set
 `EXTRACTION_PROVIDER=deepseek` and supply `DEEPSEEK_API_KEY` in the environment
 to enable natural-language planning sessions. The default is `fixture`. See
 [session configuration and testing](docs/deepseek-planning-sessions.md) and
@@ -178,6 +202,18 @@ duplicates, and activity-budget overruns, and stops after at most three attempts
 returns activity IDs and verification status, not a timed daily schedule.
 
 ## Inspect a request trace locally
+
+When a demo flight search fails, copy the **Reference** from the error banner
+and find the matching `flight_search_failed` line in the Terminal running the
+demo. The line shows the cause, the destination when known, and Duffel's HTTP
+status when it returned an error. `duffel_rejected` means Duffel returned a
+client error. `waypoint_unusable_duffel_response` means Waypoint received a reply
+but could not use the flight data. `waypoint_deadline` means the overall search
+ran out of time.
+
+For a chat failure, look for `trip_extraction_failed` with the same reference.
+It identifies whether DeepSeek was unavailable or Waypoint could not validate
+the reply. It includes DeepSeek's HTTP status for an upstream HTTP error.
 
 Set `LOCAL_AI_DASHBOARD_PASSWORD` to a private password, then start the API with
 `ENABLE_LOCAL_AI_DASHBOARD=1 uvicorn travel_ai.main:app --reload` on your local

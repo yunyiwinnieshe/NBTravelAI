@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#102923" />
+    <meta name="description" content="A two-traveler trip planning demo using Duffel test-mode flight searches and transparent destination recommendations." />
+    <title>Waypoint — plan a trip that works for both of you</title>
+    <link rel="stylesheet" href="./styles.css?v=2" />
+    <script src="./app.js?v=6" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="site-header">
+        <a class="brand" href="./index.html" aria-label="Waypoint home">
+          <span class="brand-mark" aria-hidden="true">✳</span><span>waypoint<span class="brand-dot">.</span></span>
+        </a>
+        <div class="header-right"><span class="demo-pill"><span class="live-dot"></span> LOCAL DEMO</span><span class="header-divider"></span><span class="header-caption">Built for two</span></div>
+      </header>
+
+      <main>
+        <section class="hero" aria-labelledby="hero-title">
+          <div class="hero-copy">
+            <div class="eyebrow"><span class="eyebrow-line"></span> A FAIRER WAY TO GET AWAY</div>
+            <h1 id="hero-title">Two starting points.<br /><em>One great trip.</em></h1>
+            <p>Tell us where you’re both starting. We’ll compare places you can enjoy together, with the tradeoffs in plain sight.</p>
+            <div class="hero-meta"><span class="mini-icon">↗</span> Thoughtful planning, without the guesswork</div>
+          </div>
+          <div class="route-art" aria-hidden="true">
+            <div class="art-orbit art-orbit-one"></div><div class="art-orbit art-orbit-two"></div>
+            <div class="art-line art-line-left"></div><div class="art-line art-line-right"></div>
+            <div class="art-point point-left"><span class="point-dot"></span><span>YOU</span></div>
+            <div class="art-point point-right"><span class="point-dot"></span><span>THEM</span></div>
+            <div class="art-destination"><span class="destination-star">✳</span><span>THE SWEET SPOT</span></div>
+            <span class="art-spark spark-one">✦</span><span class="art-spark spark-two">✦</span>
+          </div>
+        </section>
+
+        <div class="work-area">
+          <nav class="progress" aria-label="Planning progress">
+            <ol id="progress-list"></ol>
+          </nav>
+          <div class="content-grid">
+            <div class="primary-column">
+              <div id="error-banner" class="error-banner" role="alert" hidden></div>
+              <div id="app-content">
+                <section class="panel">
+                  <div class="section-kicker">LOCAL DEMO SETUP</div>
+                  <h2 id="page-title">Open the running demo</h2>
+                  <p class="panel-intro">This page needs the local API server for planning and recommendations. Run <code>./start-demo.command</code> in Terminal, then open the URL it prints. The port may change if 8000 is already in use.</p>
+                </section>
+              </div>
+              <div id="loading-status" class="loading-banner" role="status" aria-live="polite" hidden></div>
+            </div>
+            <aside class="sidebar" aria-label="About this demo">
+              <div class="aside-card source-card">
+                <div class="aside-icon">◈</div>
+                <h2>A demo with real logic.</h2>
+                <p>Your draft stays on the local server. DeepSeek processes chat messages, and Duffel verifies locations and searches test flights. Recommendations run after you confirm.</p>
+                <div class="source-divider"></div>
+                <div class="source-row"><span class="source-check">✓</span><span><strong>Duffel test-mode flights</strong><small>Test fares and schedules, not current bookable quotes</small></span></div>
+                <div class="source-row"><span class="source-check">✓</span><span><strong>Ranked comparisons</strong><small>Test flights are scored against a curated city list</small></span></div>
+                <div class="source-row"><span class="source-check">✓</span><span><strong>No booking</strong><small>Choosing a city just marks your favorite here</small></span></div>
+              </div>
+              <div class="aside-quote"><span class="quote-mark">“</span><p>The best destination is one that feels good for both travelers.</p><span class="quote-label">THE WAYPOINT IDEA</span></div>
+            </aside>
+          </div>
+        </div>
+      </main>
+
+      <footer class="site-footer"><span>✳ waypoint.</span><span>Made for curious travelers · Local portfolio demo</span></footer>
+    </div>
+  </body>
+</html>

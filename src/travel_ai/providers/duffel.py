@@ -301,7 +301,13 @@ class DuffelFlightOfferProvider(FlightOfferProvider):
             raise ValueError("provider clock must return a timezone-aware datetime")
 
         normalized_by_provider_id: dict[str, FlightOffer] = {}
-        for origin_code, destination_code in query.airport_pairs:
+        city_search = bool(query.origin_city_code and query.destination_city_code)
+        route_pairs = (
+            [(query.origin_city_code, query.destination_city_code)]
+            if city_search
+            else query.airport_pairs
+        )
+        for origin_code, destination_code in route_pairs:
             raw_response = self._client.create_offer_request(
                 origin_airport_code=origin_code,
                 destination_airport_code=destination_code,
@@ -310,10 +316,19 @@ class DuffelFlightOfferProvider(FlightOfferProvider):
                 cabin_class=query.cabin_class,
             )
             for raw_offer in self._parse_offers(raw_response):
-                normalized_by_provider_id.setdefault(
-                    raw_offer.id,
-                    self._normalize_offer(raw_offer, query, retrieved_at),
-                )
+                # Duffel can include nearby airports even for an airport-code query.
+                outbound, inbound = raw_offer.slices
+                origin = outbound.segments[0].origin.iata_code
+                destination = outbound.segments[-1].destination.iata_code
+                if (
+                    origin not in query.origin_airport_codes
+                    or destination not in query.destination_airport_codes
+                    or inbound.segments[0].origin.iata_code != destination
+                    or inbound.segments[-1].destination.iata_code != origin
+                ):
+                    continue
+                offer = self._normalize_offer(raw_offer, query, retrieved_at)
+                normalized_by_provider_id.setdefault(raw_offer.id, offer)
 
         return self._select_bounded_offers(list(normalized_by_provider_id.values()))
 

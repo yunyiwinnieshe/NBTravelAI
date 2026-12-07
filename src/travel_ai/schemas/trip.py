@@ -3,6 +3,7 @@
 from datetime import date
 from decimal import Decimal
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -75,6 +76,8 @@ class TripRequest(BaseModel):
     travelers: list[TravelerRequest] = Field(min_length=2, max_length=2)
     start_date: date
     end_date: date
+    destination_region: Literal["east_coast", "west_coast"] | None = None
+    destination_city: str | None = Field(default=None, min_length=1, max_length=120)
 
     @model_validator(mode="after")
     def validate_request(self) -> "TripRequest":

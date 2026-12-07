@@ -186,11 +186,54 @@ def test_requires_state_and_does_not_store_ambiguous_place(tmp_path: Path) -> No
         ]
     }
     service = resolver(tmp_path, replies)
-    with pytest.raises(OriginResolutionError, match="city and state"):
+    with pytest.raises(OriginResolutionError, match="Which state"):
         service.resolve("Springfield")
     with pytest.raises(OriginResolutionError, match="Which location"):
         service.resolve("Springfield, IL")
     assert service.location_store.get_airports("loc_not_saved") is None
+
+
+def test_unambiguous_city_names_resolve_without_state(tmp_path: Path) -> None:
+    sfo = airport("SFO", "San Francisco International", "arp_sfo", "San Francisco")
+    san = airport("SAN", "San Diego International", "arp_san", "San Diego")
+    sfo.update(latitude=37.62, longitude=-122.38)
+    san.update(latitude=32.73, longitude=-117.19)
+    sf_city = city("San Francisco", "SFO", "cit_sfo", [sfo])
+    sd_city = city("San Diego", "SAN", "cit_san", [san])
+    sf_city.update(latitude=37.77, longitude=-122.42)
+    sd_city.update(latitude=32.72, longitude=-117.16)
+    service = resolver(
+        tmp_path,
+        {"San Francisco": [sf_city], "San Diego": [sd_city]},
+    )
+    assert service.location_store.get_airports(service.resolve("San Francisco")) == [
+        "SFO"
+    ]
+    assert service.location_store.get_airports(service.resolve("San Diego")) == ["SAN"]
+
+    message = "I leave from San Francisco, my friend from San Diego; East Coast please."
+    update = PreferenceExtractionResult(
+        draft=TripRequestDraft(
+            travelers=[
+                TravelerPreferencesDraft(
+                    traveler_id="traveler_a", origin="San Francisco"
+                ),
+                TravelerPreferencesDraft(traveler_id="traveler_b", origin="San Diego"),
+            ],
+            destination_region="east_coast",
+        ),
+        status=PreferenceExtractionStatus.READY_FOR_REVIEW,
+    )
+    session = TripSessionService(
+        FixturePreferenceExtractor({message: update}),
+        RecommendationService(),
+        service,
+    )
+    turn = session.create_session(message)
+    assert turn.unsupported_requests == []
+    assert turn.trip_request_draft.destination_region == "east_coast"
+    assert all(traveler.origin_id for traveler in turn.trip_request_draft.travelers)
+    assert "Boston" not in turn.assistant_message
 
 
 def test_concurrent_workers_reuse_one_location_id(tmp_path: Path) -> None:
@@ -232,7 +275,7 @@ def test_http_clarification_retains_origin_and_traveler_context(tmp_path: Path) 
         if item["field_path"] == "travelers.traveler_a.origin"
     )
     assert question["source_message"] == "Portland without state"
-    assert "city and state" in question["question"]
+    assert "Which state" in question["question"]
 
 
 def test_http_success_saves_new_origin_and_reuses_it_without_searching_again(
