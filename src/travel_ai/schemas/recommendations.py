@@ -150,6 +150,7 @@ class FlightJourneySummary(BaseModel):
     duration_minutes: int = Field(gt=0, le=2_880)
     connection_count: int = Field(ge=0)
     carrier_codes: list[str] = Field(min_length=1)
+    flight_numbers: list[str] = Field(min_length=1)
 
     @field_validator("carrier_codes")
     @classmethod
@@ -174,6 +175,8 @@ class FlightJourneySummary(BaseModel):
             raise ValueError("journey timestamps must include a timezone")
         if self.arrival_at <= self.departure_at:
             raise ValueError("arrival_at must be after departure_at")
+        if len(self.flight_numbers) != self.connection_count + 1:
+            raise ValueError("flight_numbers must include every flight segment")
         return self
 
 

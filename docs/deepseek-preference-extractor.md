@@ -3,8 +3,9 @@
 `DeepSeekPreferenceExtractor` implements `PreferenceExtractor.extract(message,
 current_draft)`. Planning sessions can select it with
 `EXTRACTION_PROVIDER=deepseek`; see [session wiring](deepseek-planning-sessions.md).
-The default remains fixture extraction. No frontend, flight provider, or ranking
-changes are included.
+The default remains fixture extraction. The same DeepSeek call returns an
+optional `planner_reply` with plain text and the field being asked about, if any.
+The session service decides whether the reply fits the validated trip state.
 
 ## Configuration and use
 

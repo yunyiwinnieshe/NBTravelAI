@@ -50,6 +50,15 @@ class UnsupportedAcknowledgment(BaseModel):
     evidence: str = Field(min_length=1, max_length=10_000)
 
 
+class PlannerReply(BaseModel):
+    """Customer-facing text and the field its one question would resolve."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    text: str = Field(min_length=1, max_length=600)
+    question_field: str | None = Field(default=None, min_length=1, max_length=200)
+
+
 class PreferenceExtractionResult(BaseModel):
     """Structured result from one extraction attempt; not a confirmed request."""
 
@@ -62,6 +71,7 @@ class PreferenceExtractionResult(BaseModel):
     acknowledged_unsupported: list[UnsupportedAcknowledgment] = Field(
         default_factory=list
     )
+    planner_reply: PlannerReply | None = None
 
     @model_validator(mode="after")
     def validate_status_and_missing_fields(self) -> "PreferenceExtractionResult":

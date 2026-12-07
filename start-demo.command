@@ -1,5 +1,6 @@
 #!/bin/zsh
 
+unsetopt XTRACE VERBOSE
 cd "$(dirname "$0")" || exit 1
 
 DEMO_PORT=""
@@ -15,13 +16,26 @@ if [[ -z "$DEMO_PORT" ]]; then
 fi
 DEMO_URL="http://127.0.0.1:$DEMO_PORT/demo/"
 
+account=$(/usr/bin/id -un) || exit 1
+
+read_demo_key() {
+  /usr/bin/security find-generic-password -a "$account" -s "$1" -w 2>/dev/null
+}
+
+if [[ -z "${DUFFEL_ACCESS_TOKEN:-}" ]]; then
+  DUFFEL_ACCESS_TOKEN=$(read_demo_key dev.travelai.waypoint.duffel-test)
+fi
 if [[ -z "${DUFFEL_ACCESS_TOKEN:-}" ]]; then
   read -rs "DUFFEL_ACCESS_TOKEN?Duffel test token (hidden): "
   echo
 fi
+DUFFEL_ACCESS_TOKEN=${DUFFEL_ACCESS_TOKEN#"Bearer "}
 if [[ "$DUFFEL_ACCESS_TOKEN" != duffel_test_* ]]; then
-  echo "A Duffel test token is required."
+  echo "A Duffel test token is required. Update the saved token with ./save-demo-keys.command."
   exit 1
+fi
+if [[ -z "${DEEPSEEK_API_KEY:-}" ]]; then
+  DEEPSEEK_API_KEY=$(read_demo_key dev.travelai.waypoint.deepseek)
 fi
 if [[ -z "${DEEPSEEK_API_KEY:-}" ]]; then
   read -rs "DEEPSEEK_API_KEY?DeepSeek API key (hidden): "
@@ -29,6 +43,11 @@ if [[ -z "${DEEPSEEK_API_KEY:-}" ]]; then
 fi
 if [[ -z "$DEEPSEEK_API_KEY" ]]; then
   echo "A DeepSeek API key is required for planning chat."
+  exit 1
+fi
+if ! DEEPSEEK_API_KEY="$DEEPSEEK_API_KEY" .venv/bin/python -c 'import os, sys; key = os.environ["DEEPSEEK_API_KEY"]; sys.exit(not key.isascii() or any(c.isspace() for c in key))'; then
+  echo "The DeepSeek API key contains an invalid character or space."
+  echo "If the key is saved in Keychain, update it with ./save-demo-keys.command."
   exit 1
 fi
 
@@ -39,7 +58,7 @@ export ORIGIN_LOCATION_DB_PATH="$PWD/instance/locations.sqlite3"
 export EXTRACTION_PROVIDER=deepseek
 
 echo "Starting Waypoint at $DEMO_URL"
-.venv/bin/python -m uvicorn travel_ai.main:app --host 127.0.0.1 --port "$DEMO_PORT" &
+.venv/bin/python -m uvicorn travel_ai.main:app --app-dir src --host 127.0.0.1 --port "$DEMO_PORT" &
 server_pid=$!
 
 for attempt in {1..300}; do

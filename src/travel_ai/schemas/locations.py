@@ -141,6 +141,7 @@ class OriginAirportMapping(BaseModel):
 
     origin_id: str = Field(min_length=2, max_length=120, pattern=r"^[a-z0-9_]+$")
     airport_codes: list[str] = Field(min_length=1, max_length=3)
+    city_code: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
 
     @model_validator(mode="after")
     def validate_airport_codes(self) -> "OriginAirportMapping":

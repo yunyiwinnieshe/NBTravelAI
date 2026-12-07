@@ -2,6 +2,7 @@
     {
         "city_id":  "san_diego_ca",
         "name":  "San Diego",
+        "iata_city_code":  "SAN",
         "state_code":  "CA",
         "country_code":  "US",
         "metro_airport_codes":  [
@@ -18,6 +19,7 @@
     {
         "city_id":  "new_york_ny",
         "name":  "New York City",
+        "iata_city_code":  "NYC",
         "state_code":  "NY",
         "country_code":  "US",
         "metro_airport_codes":  [
@@ -36,6 +38,7 @@
     {
         "city_id":  "seattle_wa",
         "name":  "Seattle",
+        "iata_city_code":  "SEA",
         "state_code":  "WA",
         "country_code":  "US",
         "metro_airport_codes":  [
@@ -53,6 +56,7 @@
     {
         "city_id":  "denver_co",
         "name":  "Denver",
+        "iata_city_code":  "DEN",
         "state_code":  "CO",
         "country_code":  "US",
         "metro_airport_codes":  [
@@ -69,6 +73,7 @@
     {
         "city_id":  "chicago_il",
         "name":  "Chicago",
+        "iata_city_code":  "CHI",
         "state_code":  "IL",
         "country_code":  "US",
         "metro_airport_codes":  [
@@ -86,6 +91,7 @@
     {
         "city_id":  "miami_fl",
         "name":  "Miami",
+        "iata_city_code":  "MIA",
         "state_code":  "FL",
         "country_code":  "US",
         "metro_airport_codes":  [
@@ -104,6 +110,7 @@
     {
         "city_id":  "new_orleans_la",
         "name":  "New Orleans",
+        "iata_city_code":  "MSY",
         "state_code":  "LA",
         "country_code":  "US",
         "metro_airport_codes":  [
@@ -119,6 +126,7 @@
     {
         "city_id":  "nashville_tn",
         "name":  "Nashville",
+        "iata_city_code":  "BNA",
         "state_code":  "TN",
         "country_code":  "US",
         "metro_airport_codes":  [
@@ -134,6 +142,7 @@
     {
         "city_id":  "las_vegas_nv",
         "name":  "Las Vegas",
+        "iata_city_code":  "LAS",
         "state_code":  "NV",
         "country_code":  "US",
         "metro_airport_codes":  [
@@ -151,6 +160,7 @@
     {
         "city_id":  "washington_dc",
         "name":  "Washington",
+        "iata_city_code":  "WAS",
         "state_code":  "DC",
         "country_code":  "US",
         "metro_airport_codes":  [

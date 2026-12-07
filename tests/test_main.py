@@ -137,5 +137,8 @@ def test_trip_session_starts_collecting_without_an_initial_message() -> None:
     assert response.status_code == 200
     assert response.json()["state"] == "collecting"
     assert len(response.json()["missing_fields"]) == 8
-    assert len(response.json()["pending_questions"]) == 3
-    assert "including the year" in response.json()["assistant_message"]
+    assert len(response.json()["pending_questions"]) == 2
+    assert "Where are you leaving from?" in response.json()["assistant_message"]
+    assert (
+        "Where is your companion leaving from?" in response.json()["assistant_message"]
+    )

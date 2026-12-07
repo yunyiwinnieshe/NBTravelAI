@@ -99,12 +99,12 @@ python -m pytest
 ## Run the browser demo
 
 Install the dependencies above, then run `./start-demo.command` in a terminal.
-It prompts privately for a Duffel **test** token and a DeepSeek API key, starts
-the local server, and opens the URL it prints. It uses port 8000 when free and
-otherwise chooses another port through 8009. You can also export
-`DUFFEL_ACCESS_TOKEN` and `DEEPSEEK_API_KEY` before running it. The script
-sets Duffel flight search and location lookup plus DeepSeek extraction; it does
-not save either key. Keep the terminal open while using the demo.
+On macOS, run `./save-demo-keys.command` once to save a Duffel **test** token and
+a DeepSeek API key in Keychain. Run it again to replace the saved keys. The
+launcher uses exported `DUFFEL_ACCESS_TOKEN` and `DEEPSEEK_API_KEY`
+first, then Keychain, and prompts privately for any key still missing. It starts
+the local server on the first free port from 8000 through 8009 and opens the URL.
+Keep the terminal open while using the demo.
 
 The browser uses `POST /trip-sessions` for chat or a new form session, `PUT
 /trip-sessions/{session_id}/draft` for form edits, and a separate `confirm`
@@ -119,7 +119,10 @@ data; replacing those would require a separate data source integration.
 
 ## DeepSeek extraction and planning sessions
 
-The DeepSeek adapter converts messages into validated sparse trip updates. Set
+DeepSeek proposes trip edits and writes a short chat reply in the same call.
+The backend applies validated edits and uses a built-in reply for validation
+problems or when the model's wording does not match the validated state. The
+traveler can open the review screen from chat and confirm before any search. Set
 `EXTRACTION_PROVIDER=deepseek` and supply `DEEPSEEK_API_KEY` in the environment
 to enable natural-language planning sessions. The default is `fixture`. See
 [session configuration and testing](docs/deepseek-planning-sessions.md) and
@@ -191,6 +194,18 @@ duplicates, and activity-budget overruns, and stops after at most three attempts
 returns activity IDs and verification status, not a timed daily schedule.
 
 ## Inspect a request trace locally
+
+When a demo flight search fails, copy the **Reference** from the error banner
+and find the matching `flight_search_failed` line in the Terminal running the
+demo. The line shows the cause, the destination when known, and Duffel's HTTP
+status when it returned an error. `duffel_rejected` means Duffel returned a
+client error. `waypoint_unusable_duffel_response` means Waypoint received a reply
+but could not use the flight data. `waypoint_deadline` means the overall search
+ran out of time.
+
+For a chat failure, look for `trip_extraction_failed` with the same reference.
+It identifies whether DeepSeek was unavailable or Waypoint could not validate
+the reply. It includes DeepSeek's HTTP status for an upstream HTTP error.
 
 Set `LOCAL_AI_DASHBOARD_PASSWORD` to a private password, then start the API with
 `ENABLE_LOCAL_AI_DASHBOARD=1 uvicorn travel_ai.main:app --reload` on your local

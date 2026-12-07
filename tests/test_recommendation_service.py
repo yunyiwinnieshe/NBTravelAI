@@ -81,6 +81,39 @@ def test_workflow_returns_valid_deterministic_ranked_response() -> None:
             assert sum("shortest_travel" in o.labels for o in group.options) == 1
             assert sum("fewest_connections" in o.labels for o in group.options) == 1
             assert all(o.round_trip_price_usd <= 500 for o in group.options)
+    chicago = next(
+        result
+        for result in response.recommendations
+        if result.destination.destination_id == "chicago_il"
+    )
+    alice_flights = next(
+        group.options
+        for group in chicago.flight_options_by_traveler
+        if group.traveler_id == "alice"
+    )
+    assert ["ZZ101", "ZZ102"] in [
+        option.outbound.flight_numbers for option in alice_flights
+    ]
+
+
+@pytest.mark.parametrize(
+    ("region", "expected_city"),
+    [("east_coast", "miami_fl"), ("west_coast", "seattle_wa")],
+)
+def test_destination_region_limits_candidate_cities(region, expected_city) -> None:
+    trip = request().model_copy(update={"destination_region": region})
+    response = RecommendationService().get_recommendations(trip)
+    assert [item.destination.destination_id for item in response.recommendations] == [
+        expected_city
+    ]
+
+
+def test_specific_city_search_only_returns_that_city() -> None:
+    trip = request().model_copy(update={"destination_city": "Chicago"})
+    response = RecommendationService().get_recommendations(trip)
+    assert [item.destination.destination_id for item in response.recommendations] == [
+        "chicago_il"
+    ]
 
 
 @pytest.mark.parametrize("change", ["budget", "dates"])

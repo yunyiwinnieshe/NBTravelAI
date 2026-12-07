@@ -75,7 +75,9 @@ class SessionPreferenceExtractor(PreferenceExtractor):
         if context is None:
             context = ExtractionContext()
         if not self._slots.acquire(blocking=False):
-            raise DeepSeekUnavailableError("Trip processing is busy. Please try again.")
+            raise DeepSeekUnavailableError(
+                "Trip processing is busy. Please try again.", reason="waypoint_busy"
+            )
         deadline = monotonic() + self._policy.total_timeout_seconds
         snapshot = current_draft.model_copy(deep=True)
         context = context.model_copy(deep=True)
@@ -91,13 +93,15 @@ class SessionPreferenceExtractor(PreferenceExtractor):
         except RuntimeError:
             self._slots.release()
             raise DeepSeekUnavailableError(
-                "Trip processing is unavailable. Please try again."
+                "Trip processing is unavailable. Please try again.",
+                reason="waypoint_extraction_unavailable",
             ) from None
         try:
             return future.result(timeout=max(0, deadline - monotonic()))
         except TimeoutError:
             raise DeepSeekUnavailableError(
-                "Trip processing timed out. Please try again."
+                "Trip processing timed out. Please try again.",
+                reason="waypoint_extraction_deadline",
             ) from None
 
     def _attempts(self, message, snapshot, context, deadline):
@@ -105,7 +109,8 @@ class SessionPreferenceExtractor(PreferenceExtractor):
             for attempt in range(self._policy.max_retries + 1):
                 if monotonic() >= deadline:
                     raise DeepSeekUnavailableError(
-                        "Trip processing timed out. Please try again."
+                        "Trip processing timed out. Please try again.",
+                        reason="waypoint_extraction_deadline",
                     )
                 try:
                     with stage("extraction_attempt", retry_attempt=attempt + 1):

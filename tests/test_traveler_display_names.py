@@ -11,7 +11,10 @@ from travel_ai.services.preference_extraction import FixturePreferenceExtractor
 def test_optional_name_and_fallback() -> None:
     traveler = TravelerPreferencesDraft(traveler_id="traveler_a")
     assert traveler.display_name is None
-    assert traveler.display_label == "Traveler A"
+    assert traveler.display_label == "You"
+    assert TravelerPreferencesDraft(traveler_id="traveler_b").display_label == (
+        "Your companion"
+    )
     traveler = TravelerPreferencesDraft(traveler_id="traveler_b", display_name=" Ivy ")
     assert traveler.display_name == "Ivy"
     assert traveler.display_label == "Ivy"

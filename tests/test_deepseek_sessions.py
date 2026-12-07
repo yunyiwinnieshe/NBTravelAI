@@ -21,7 +21,13 @@ from travel_ai.services.session_extraction import (
 )
 
 
-def reply(operations=None, issues=None, unsupported=None, acknowledgments=None):
+def reply(
+    operations=None,
+    issues=None,
+    unsupported=None,
+    acknowledgments=None,
+    planner_reply=None,
+):
     return httpx.Response(
         200,
         json={
@@ -35,6 +41,7 @@ def reply(operations=None, issues=None, unsupported=None, acknowledgments=None):
                                 "missing_fields": issues or [],
                                 "unsupported_requests": unsupported or [],
                                 "acknowledged_unsupported": acknowledgments or [],
+                                "planner_reply": planner_reply,
                             }
                         )
                     },
@@ -54,7 +61,7 @@ COMPLETE = (
 )
 
 
-def complete_reply(message=COMPLETE):
+def complete_reply(message=COMPLETE, planner_reply=None):
     return reply(
         [
             op("start_date", "2099-06-10", message),
@@ -72,7 +79,8 @@ def complete_reply(message=COMPLETE):
                     ("max_travel_time_hours", 10),
                 ]
             ],
-        ]
+        ],
+        planner_reply=planner_reply,
     )
 
 
@@ -237,6 +245,27 @@ def test_provider_failures_preserve_entire_session(
         == attempts
     )
     assert trace["stages"][-1]["http_status"] == status
+    reason = {
+        "timeout": "deepseek_timeout",
+        "connection": "deepseek_connection_error",
+        "server": "deepseek_unavailable",
+        "rate": "deepseek_unavailable",
+        "auth": "deepseek_authentication",
+        "json": "invalid_response_format",
+        "path": "unverified_edit",
+    }[failure]
+    event = next(s for s in trace["stages"] if s["stage"] == "extraction_failure")
+    assert event["reason"] == reason
+    assert event["upstream_status"] == {"server": 503, "rate": 429, "auth": 401}.get(
+        failure
+    )
+    trace_id = response.headers["X-Trace-ID"]
+    assert f"trip_extraction_failed trace_id={trace_id} reason={reason}" in caplog.text
+    if status == 502:
+        assert (
+            "Waypoint couldn’t verify DeepSeek’s reply"
+            in response.json()["detail"]["message"]
+        )
     calls_view = client.get(
         "/observability/ai-calls", auth=("local", "test-password")
     ).json()
@@ -267,7 +296,7 @@ def test_failed_extraction_can_continue_with_structured_draft(live_api):
         f"/trip-sessions/{sid}/messages", json={"message": "Change my budget"}
     )
     assert failed.status_code == 503
-    assert "enter your trip details directly" in failed.text
+    assert "switch to Guided form" in failed.json()["detail"]["message"]
     assert snapshot(service, sid) == before
 
     draft = first["trip_request_draft"]
@@ -381,7 +410,7 @@ def test_short_answer_uses_only_displayed_questions(live_api):
     client, service, script, calls = live_api
     initial = client.post("/trip-sessions", json={}).json()
     sid = initial["session_id"]
-    assert len(initial["pending_questions"]) == 3
+    assert len(initial["pending_questions"]) == 2
     script["handler"] = lambda request, context: complete_reply()
     client.post(f"/trip-sessions/{sid}/messages", json={"message": COMPLETE})
     message = "Remove my airfare budget."
@@ -429,6 +458,8 @@ def test_unsupported_notice_persists_until_explicit_acknowledgment(live_api, nat
     script["handler"] = lambda request, context: reply()
     result = client.post(url, json={"message": "Hello"}).json()
     assert result["unsupported_requests"][0]["request_id"] == request_id
+    assert "Hotel preferences" not in result["assistant_message"]
+    assert "earlier request" in result["assistant_message"]
     if natural:
         script["handler"] = lambda request, context: reply(
             acknowledgments=[
@@ -742,3 +773,242 @@ def test_bare_year_without_pending_question_preserves_reviewed_dates(live_api):
     assert result["state"] == "review"
     assert result["missing_fields"] == []
     assert result["recommendations"] == []
+
+
+def test_full_model_reply_is_shown_and_question_is_used_on_the_next_turn(live_api):
+    client, _, script, calls = live_api
+    message = "We want to go to the East Coast for four days starting Dec 26."
+    question = "A four-day East Coast getaway sounds fun. Did you mean Dec 26, 2099?"
+    script["handler"] = lambda request, context: reply(
+        issues=[
+            {
+                "field_path": "start_date",
+                "reason": "ambiguous",
+                "clarification_question": "What year is your departure?",
+            }
+        ],
+        planner_reply={"question_field": "start_date", "text": question},
+    )
+    turn = client.post("/trip-sessions", json={"initial_message": message}).json()
+    assert len(calls) == 1
+    assert "conversation_context" not in calls[-1]
+    assert turn["trip_request_draft"]["destination_region"] == "east_coast"
+    assert turn["trip_request_draft"]["start_date"] is None
+    assert turn["unsupported_requests"] == []
+    assert turn["assistant_message"] == question
+    assert [item["question"] for item in turn["pending_questions"]] == [question]
+    script["handler"] = lambda request, context: reply(
+        [op("start_date", "2099-12-26", "Yes")],
+        planner_reply={
+            "question_field": "end_date",
+            "text": "Dec 26 it is. When would you like to return?",
+        },
+    )
+    follow_up = client.post(
+        f"/trip-sessions/{turn['session_id']}/messages", json={"message": "Yes"}
+    ).json()
+    assert len(calls) == 2
+    assert follow_up["trip_request_draft"]["start_date"] == "2099-12-26"
+    assert follow_up["pending_questions"][0]["field_path"] == "end_date"
+    assert calls[-1]["conversation_context"]["pending_questions"] == [
+        {
+            "field_path": "start_date",
+            "question": question,
+            "source_message": message,
+        }
+    ]
+
+
+def test_first_message_can_name_a_companion_and_origins_with_a_typo(live_api):
+    client, service, script, _ = live_api
+    service.origin_resolver = Mock()
+    service.origin_resolver.resolve.side_effect = {
+        "San Francisco": "san_francisco_ca",
+        "San Diego": "san_diego_ca",
+    }.__getitem__
+    departure = "i am flying from san francisco"
+    companion = "my freind ivy is flying from san diego"
+    question = (
+        "You’re flying from San Francisco and Ivy from San Diego. When is the trip?"
+    )
+    script["handler"] = lambda request, context: reply(
+        [
+            op("travelers.traveler_a.origin", "San Francisco", departure),
+            op("travelers.traveler_b.origin", "San Diego", companion),
+            op("travelers.traveler_b.display_name", "Ivy", "my freind ivy"),
+        ],
+        planner_reply={"text": question, "question_field": "start_date"},
+    )
+    response = client.post(
+        "/trip-sessions", json={"initial_message": f"{departure} and {companion}"}
+    )
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    you, ivy = turn["trip_request_draft"]["travelers"]
+    assert (you["origin"], ivy["origin"], ivy["display_name"]) == (
+        "San Francisco",
+        "San Diego",
+        "Ivy",
+    )
+    assert turn["assistant_message"] == question
+
+
+def test_shared_warm_destination_resolves_both_temperature_questions(live_api):
+    client, _, script, _ = live_api
+    message = (
+        "my friend and I are travling, we wanted to go to "
+        "somewhere warm in the east of US"
+    )
+    temperature_fields = [
+        f"travelers.{traveler}.preferences.temperature_range"
+        for traveler in ("traveler_a", "traveler_b")
+    ]
+    script["handler"] = lambda request, context: reply(
+        [op("destination_region", "east_coast", "east of US")],
+        issues=[
+            {
+                "field_path": path,
+                "reason": "ambiguous",
+                "clarification_question": "What temperature range do you prefer?",
+            }
+            for path in temperature_fields
+        ],
+        planner_reply={
+            "text": "What temperature range do you prefer?",
+            "question_field": temperature_fields[0],
+        },
+    )
+    response = client.post("/trip-sessions", json={"initial_message": message})
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    for traveler in turn["trip_request_draft"]["travelers"]:
+        assert traveler["preferences"]["temperature_range"] == {
+            "minimum_celsius": 20,
+            "maximum_celsius": 30,
+        }
+    assert not set(temperature_fields).intersection(turn["missing_fields"])
+    assert "temperature range do you prefer" not in turn["assistant_message"]
+
+
+@pytest.mark.parametrize(
+    "planner_reply",
+    [
+        {"question_field": "travelers.traveler_a.budget_usd", "text": "Where next?"},
+        {"question_field": 12, "text": "Where next?"},
+        {"text": "Where next?"},
+    ],
+)
+def test_unusable_reply_falls_back_without_losing_valid_edits(live_api, planner_reply):
+    client, _, script, _ = live_api
+    sid = client.post("/trip-sessions", json={}).json()["session_id"]
+    script["handler"] = lambda request, context: reply(
+        [op("travelers.traveler_a.budget_usd", 800, "$800")],
+        planner_reply=planner_reply,
+    )
+    turn = client.post(
+        f"/trip-sessions/{sid}/messages",
+        json={"message": "I can spend $800 on flights"},
+    ).json()
+    assert "Where next?" not in turn["assistant_message"]
+    assert turn["trip_request_draft"]["travelers"][0]["budget_usd"] == 800
+
+
+def test_model_can_invite_review_but_backend_controls_search(live_api):
+    client, service, script, calls = live_api
+    text = "I have enough to put your trip together. Take a look at the details."
+    script["handler"] = lambda request, context: complete_reply(
+        planner_reply={"text": text}
+    )
+    turn = client.post("/trip-sessions", json={"initial_message": COMPLETE}).json()
+    assert turn["state"] == "review"
+    assert turn["assistant_message"].startswith(text + "\n")
+    assert "Alice would leave from Boston, up to $500" in turn["assistant_message"]
+    assert "Bob would leave from New York, up to $500" in turn["assistant_message"]
+    assert turn["pending_questions"] == []
+    assert len(calls) == 1
+    service.recommendation_service.get_recommendations.assert_not_called()
+
+
+def test_location_validation_overrides_model_wording(live_api):
+    client, _, script, _ = live_api
+    first = start_complete(live_api)
+    message = "Change my departure city to Chicago."
+    script["handler"] = lambda request, context: reply(
+        [op("travelers.traveler_a.origin", "Chicago", message)],
+        planner_reply={
+            "question_field": "travelers.traveler_a.origin",
+            "text": "I saved Chicago. Is that the airport you wanted?",
+        },
+    )
+    turn = client.post(
+        f"/trip-sessions/{first['session_id']}/messages", json={"message": message}
+    ).json()
+    assert turn["trip_request_draft"]["travelers"][0]["origin"] == "Boston"
+    assert "I saved Chicago" not in turn["assistant_message"]
+    assert "Which place did you mean" in turn["assistant_message"]
+
+
+def test_specific_destination_replaces_region_without_rejecting_origins(live_api):
+    client, service, script, _ = live_api
+    service.origin_resolver = Mock()
+    service.origin_resolver.resolve.side_effect = {
+        "San Francisco": "san_francisco_ca",
+        "San Diego": "san_diego_ca",
+    }.__getitem__
+    script["handler"] = lambda request, context: reply(
+        planner_reply={
+            "question_field": "start_date",
+            "text": "Do you mean December 26 this year?",
+        },
+    )
+    first = client.post(
+        "/trip-sessions",
+        json={
+            "initial_message": "We want to go to the East Coast for about four days "
+            "starting Dec 26.",
+        },
+    ).json()
+    assert first["trip_request_draft"]["destination_region"] == "east_coast"
+    question = "Is December 26 this year the day you’d like to leave?"
+    script["handler"] = lambda request, context: reply(
+        [
+            op(
+                "travelers.traveler_a.origin",
+                "San Francisco",
+                "i am from san francisco",
+            ),
+            op(
+                "travelers.traveler_b.origin",
+                "San Diego",
+                "my friend is from san diego",
+            ),
+            op("destination_city", "New York City", "we wanted to go to new york"),
+        ],
+        issues=[
+            {
+                "field_path": f"travelers.{tid}.origin",
+                "reason": "unsupported",
+                "clarification_question": "Only Boston and New York are supported.",
+            }
+            for tid in ("traveler_a", "traveler_b")
+        ],
+        planner_reply={"question_field": "start_date", "text": question},
+    )
+    turn = client.post(
+        f"/trip-sessions/{first['session_id']}/messages",
+        json={
+            "message": "i am from san francisco and my friend is from san diego, "
+            "we wanted to go to new york",
+        },
+    ).json()
+    draft = turn["trip_request_draft"]
+    assert draft["destination_city"] == "New York City"
+    assert draft["destination_region"] is None
+    assert [traveler["origin_id"] for traveler in draft["travelers"]] == [
+        "san_francisco_ca",
+        "san_diego_ca",
+    ]
+    assert turn["unsupported_requests"] == []
+    assert len(turn["pending_questions"]) == 1
+    assert question in turn["assistant_message"]
+    assert "Boston" not in turn["assistant_message"]

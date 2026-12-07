@@ -77,23 +77,89 @@ def workflow():
     return service, session_id, results, recommendations
 
 
-def test_partial_details_and_three_focused_questions(workflow):
+def test_partial_details_and_two_focused_questions(workflow):
     service, sid, _, recommendations = workflow
     turn = service.add_message(sid, "partial")
     assert turn.state == "collecting"  # Despite extractor claiming readiness.
     assert turn.pending_questions[0].question == (
         "What is Alice's maximum round-trip airfare budget in USD?"
     )
-    assert len(turn.pending_questions) == 3
-    assert turn.assistant_message == "\n".join(
-        q.question for q in turn.pending_questions
+    assert len(turn.pending_questions) == 2
+    assert "I have you leaving from Boston and Bob from New York." in (
+        turn.assistant_message
     )
+    assert all(q.question in turn.assistant_message for q in turn.pending_questions)
     assert len(turn.missing_fields) == 4
     assert [t.origin_id for t in turn.trip_request_draft.travelers] == [
         "boston_ma",
         "new_york_ny",
     ]
     recommendations.get_recommendations.assert_not_called()
+
+
+def test_named_companion_and_conflicting_dates_are_explained(workflow):
+    service, sid, scripts, _ = workflow
+    scripts["friend"] = extraction(b={"display_name": "Ivy"})
+    first = service.add_message(sid, "friend")
+    assert first.trip_request_draft.travelers[0].display_name is None
+    assert first.trip_request_draft.travelers[1].display_name == "Ivy"
+    assert [q.question for q in first.pending_questions] == [
+        "Where are you leaving from?",
+        "Where is Ivy leaving from?",
+    ]
+    assert first.assistant_message.startswith("Got it — you're planning with Ivy.")
+
+    scripts["dates"] = extraction(
+        a={"origin": "Boston"},
+        b={"origin": "New York"},
+        start_date="2099-12-25",
+        end_date="2100-01-01",
+    )
+    conflict = service.add_message(sid, "dates")
+    assert str(conflict.trip_request_draft.start_date) == "2099-12-25"
+    assert str(conflict.trip_request_draft.end_date) == "2100-01-01"
+    assert "8 calendar days" in conflict.assistant_message
+    assert conflict.assistant_message.count("Which date would you like to change?") == 1
+    assert "When would you like to leave?" not in conflict.assistant_message
+    assert len(conflict.pending_questions) == 1
+    assert "I have you leaving from Boston and Ivy from New York." in (
+        conflict.assistant_message
+    )
+
+    scripts["budgets"] = extraction(a={"budget_usd": 2000}, b={"budget_usd": 500})
+    after_budgets = service.add_message(sid, "budgets")
+    assert "airfare budget" not in after_budgets.assistant_message
+    assert "Ivy" in after_budgets.trip_request_draft.travelers[1].display_label
+    assert "I've saved your $2,000 flight budget and Ivy's $500 budget." in (
+        after_budgets.assistant_message
+    )
+    scripts["repeat"] = extraction()
+    repeated = service.add_message(sid, "repeat")
+    assert repeated.assistant_message.startswith("I have the dates you gave me.")
+    assert len(repeated.pending_questions) == 1
+
+    scripts["fix"] = extraction(end_date="2099-12-28")
+    fixed = service.add_message(sid, "fix")
+    assert "Which date would you like to change?" not in fixed.assistant_message
+    assert "What is your maximum one-way travel time" in fixed.assistant_message
+
+
+def test_region_preference_is_confirmed_and_used_for_search(workflow):
+    service, sid, scripts, _ = workflow
+    scripts["region"] = extraction(destination_region="east_coast")
+    turn = service.add_message(sid, "region")
+    assert turn.trip_request_draft.destination_region == "east_coast"
+    assert "East Coast destinations" in turn.assistant_message
+    scripts["complete"] = extraction(
+        a={"origin": "Boston", "budget_usd": 500, "max_travel_time_hours": 10},
+        b={"origin": "New York", "budget_usd": 500, "max_travel_time_hours": 10},
+        start_date="2099-06-10",
+        end_date="2099-06-14",
+    )
+    review = service.add_message(sid, "complete")
+    assert "East Coast destinations" in review.assistant_message
+    trip = service._build_trip_request(review.trip_request_draft)
+    assert trip.destination_region == "east_coast"
 
 
 def test_unclear_value_preserves_old_value_and_saves_other_preferences(workflow):
@@ -121,9 +187,10 @@ def test_complete_review_and_single_traveler_correction(workflow):
     service, sid, scripts, recommendations = workflow
     turn = service.add_message(sid, "complete")
     assert turn.state == "review"
-    assert "Boston (boston_ma)" in turn.assistant_message
-    assert "New York (new_york_ny)" in turn.assistant_message
-    assert turn.assistant_message.count("Preferences: none provided") == 2
+    assert "Alice would leave from Boston" in turn.assistant_message
+    assert "Bob would leave from New York" in turn.assistant_message
+    assert "boston_ma" not in turn.assistant_message
+    assert turn.assistant_message.startswith("Here's the trip I have:")
     scripts["correction"] = extraction({"budget_usd": 600})
     updated = service.add_message(sid, "correction")
     assert updated.trip_request_draft.travelers[0].budget_usd == 600
@@ -206,7 +273,8 @@ def test_hard_constraints_before_unsupported_preference(workflow):
     assert "continue without" in turn.assistant_message
     assert len(turn.pending_questions) == 2
     turn = service.add_message(sid, "complete")
-    assert "outside V1" in turn.assistant_message
+    assert "outside V1" not in turn.assistant_message
+    assert len(turn.unsupported_requests) == 1
     scripts["remove"] = extraction({"preferences": {"interest_tags": []}})
     assert service.add_message(sid, "remove").state == "review"
 

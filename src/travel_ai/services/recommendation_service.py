@@ -10,6 +10,12 @@ from datetime import UTC, datetime
 from threading import BoundedSemaphore
 from time import perf_counter
 
+from travel_ai.clients.duffel import (
+    DuffelApiError,
+    DuffelError,
+    DuffelResponseError,
+    DuffelTimeoutError,
+)
 from travel_ai.providers.base import FlightOfferProvider, OriginAirportProvider
 from travel_ai.providers.duffel import DuffelFlightOfferProvider
 from travel_ai.providers.fixtures import (
@@ -17,6 +23,7 @@ from travel_ai.providers.fixtures import (
     FixtureFlightOfferProvider,
     FixtureOriginAirportProvider,
 )
+from travel_ai.schemas.destinations import City
 from travel_ai.schemas.flights import FlightOffer, FlightSearchQuery, FlightSlice
 from travel_ai.schemas.generated_explanations import ExplainedRecommendationResponse
 from travel_ai.schemas.ranking import DestinationRankingInput
@@ -33,7 +40,7 @@ from travel_ai.schemas.recommendations import (
     TravelerFlightOptions,
     TravelerOfferReference,
 )
-from travel_ai.schemas.trip import TripRequest
+from travel_ai.schemas.trip import TravelerRequest, TripRequest
 from travel_ai.services.ai_tracing import record_stage, stage
 from travel_ai.services.constraint_engine import evaluate_traveler_city_offers
 from travel_ai.services.destination_ranking import rank_destinations
@@ -64,15 +71,70 @@ class UnsupportedOriginError(ValueError):
 class RecommendationProviderError(RuntimeError):
     """A configured recommendation data source failed during a request."""
 
-    def __init__(self, message: str, *, retryable: bool = True) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = True,
+        reason: str = "waypoint_search_failed",
+        destination_id: str | None = None,
+        upstream_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.reason = reason
+        self.destination_id = destination_id
+        self.upstream_status = upstream_status
+
+
+def _flight_search_error(
+    error: Exception, destination_id: str
+) -> RecommendationProviderError:
+    status = error.http_status if isinstance(error, DuffelError) else None
+    if isinstance(error, DuffelResponseError):
+        reason = "waypoint_unusable_duffel_response"
+    elif isinstance(error, DuffelTimeoutError):
+        reason = "duffel_request_timeout"
+    elif status is not None:
+        reason = "duffel_unavailable" if status >= 500 else "duffel_rejected"
+    elif isinstance(error, DuffelApiError):
+        reason = "duffel_unreachable"
+    else:
+        reason = "waypoint_search_failed"
+    return RecommendationProviderError(
+        "Flight offer data is temporarily unavailable",
+        reason=reason,
+        destination_id=destination_id,
+        upstream_status=status,
+    )
 
 
 NO_MATCH_GUIDANCE = (
     "No destination meets both travelers' current constraints in this search. "
     "Adjust a budget, travel-time limit, date, or origin and try again."
 )
+_REGION_STATES = {
+    "east_coast": frozenset(
+        {
+            "ME",
+            "NH",
+            "MA",
+            "RI",
+            "CT",
+            "NY",
+            "NJ",
+            "DE",
+            "MD",
+            "DC",
+            "VA",
+            "NC",
+            "SC",
+            "GA",
+            "FL",
+        }
+    ),
+    "west_coast": frozenset({"CA", "OR", "WA"}),
+}
 
 
 def _journey(flight_slice: FlightSlice) -> FlightJourneySummary:
@@ -88,6 +150,10 @@ def _journey(flight_slice: FlightSlice) -> FlightJourneySummary:
                 segment.marketing_carrier_code for segment in flight_slice.segments
             )
         ),
+        flight_numbers=[
+            f"{segment.marketing_carrier_code}{segment.flight_number}"
+            for segment in flight_slice.segments
+        ],
     )
 
 
@@ -133,7 +199,7 @@ class RecommendationService:
         *,
         allow_example_flights: bool | None = None,
         explainer: GroundedRecommendationExplainer | None = None,
-        total_timeout_seconds: float = 30.0,
+        total_timeout_seconds: float = 120.0,
     ) -> None:
         if not math.isfinite(total_timeout_seconds) or total_timeout_seconds <= 0:
             raise ValueError("recommendation timeout must be positive and finite")
@@ -174,7 +240,9 @@ class RecommendationService:
         """Return up to three eligible cities or an explained no-match result."""
         self.ensure_available()
         if not _slots.acquire(blocking=False):
-            raise RecommendationProviderError("Recommendation search is busy")
+            raise RecommendationProviderError(
+                "Recommendation search is busy", reason="waypoint_busy"
+            )
         started = perf_counter()
         deadline = started + self.total_timeout_seconds
         try:
@@ -194,7 +262,7 @@ class RecommendationService:
                 "recommendation_deadline", started, "error", error_type="TimeoutError"
             )
             raise RecommendationProviderError(
-                "Recommendation search timed out"
+                "Recommendation search timed out", reason="waypoint_deadline"
             ) from None
 
     def _run_recommendations(
@@ -208,7 +276,54 @@ class RecommendationService:
     @staticmethod
     def _check_deadline(deadline: float) -> None:
         if perf_counter() >= deadline:
-            raise RecommendationProviderError("Recommendation search timed out")
+            raise RecommendationProviderError(
+                "Recommendation search timed out", reason="waypoint_deadline"
+            )
+
+    def _search_eligible_offers(
+        self,
+        query: FlightSearchQuery,
+        traveler: TravelerRequest,
+        city: City,
+        deadline: float,
+    ) -> list[FlightOffer]:
+        self._check_deadline(deadline)
+        try:
+            with stage(
+                "provider",
+                provider=type(self.flight_provider).__name__,
+                version=getattr(self.flight_provider, "source_version", None),
+            ):
+                offers = self.flight_provider.search(query)
+                if not isinstance(offers, list) or any(
+                    not isinstance(offer, FlightOffer)
+                    or offer.is_fixture != (self.flight_provider.data_mode == "fixture")
+                    for offer in offers
+                ):
+                    raise ValueError("flight provider returned invalid offers")
+        except Exception as error:
+            raise _flight_search_error(error, city.city_id) from error
+        self._check_deadline(deadline)
+        with stage("constraints", candidate_count=len(offers)) as details:
+            result = evaluate_traveler_city_offers(
+                traveler,
+                city,
+                query.origin_airport_codes,
+                query.departure_date,
+                query.return_date,
+                offers,
+            )
+            details["eligible_count"] = len(result.eligible_offers)
+            details["rejected_count"] = len(result.rejected_offers)
+        for rejection in result.rejected_offers:
+            logger.info(
+                "recommendation_offer_rejected",
+                extra={
+                    "destination_id": rejection.city_id,
+                    "reason_codes": [reason.value for reason in rejection.reason_codes],
+                },
+            )
+        return result.eligible_offers
 
     def _build_recommendations(
         self, trip_request: TripRequest, deadline: float
@@ -223,18 +338,18 @@ class RecommendationService:
             raise ValueError("recommendation clock must include a timezone")
         travelers = tuple(trip_request.travelers)
         origins = {}
+        origin_city_codes = {}
         for traveler in travelers:
+            self._check_deadline(deadline)
             try:
-                self._check_deadline(deadline)
                 with stage(
                     "provider",
                     provider=type(self.origin_provider).__name__,
                     version=getattr(self.origin_provider, "source_version", None),
                 ):
-                    origins[traveler.traveler_id] = self.origin_provider.resolve(
-                        traveler.origin_id
-                    ).airport_codes
-                    self._check_deadline(deadline)
+                    origin = self.origin_provider.resolve(traveler.origin_id)
+                    origins[traveler.traveler_id] = origin.airport_codes
+                    origin_city_codes[traveler.traveler_id] = origin.city_code
             except FixtureDataError as error:
                 raise UnsupportedOriginError(
                     "This demo supports Boston or New York departure locations."
@@ -245,13 +360,23 @@ class RecommendationService:
                 ) from error
             except Exception as error:
                 raise RecommendationProviderError(
-                    "Origin airport data is temporarily unavailable"
+                    "Origin airport data is temporarily unavailable",
+                    reason="waypoint_origin_lookup_failed",
                 ) from error
 
         candidates = []
         exclusions = []
         response_details_by_destination = {}
         for city in self.destinations.cities:
+            if trip_request.destination_city:
+                if city.name.casefold() != trip_request.destination_city.casefold():
+                    continue
+            elif (
+                trip_request.destination_region
+                and city.state_code
+                not in _REGION_STATES[trip_request.destination_region]
+            ):
+                continue
             eligible = []
             for traveler in travelers:
                 if self.flight_provider.data_mode == "live" and set(
@@ -272,52 +397,40 @@ class RecommendationService:
                     destination_id=city.city_id,
                     origin_airport_codes=origins[traveler.traveler_id],
                     destination_airport_codes=city.metro_airport_codes,
+                    origin_city_code=origin_city_codes[traveler.traveler_id],
+                    destination_city_code=city.iata_city_code,
                     departure_date=trip_request.start_date,
                     return_date=trip_request.end_date,
                 )
-                try:
-                    self._check_deadline(deadline)
-                    with stage(
-                        "provider",
-                        provider=type(self.flight_provider).__name__,
-                        version=getattr(self.flight_provider, "source_version", None),
-                    ):
-                        offers = self.flight_provider.search(query)
-                        self._check_deadline(deadline)
-                        if not isinstance(offers, list) or any(
-                            not isinstance(offer, FlightOffer)
-                            or offer.is_fixture
-                            != (self.flight_provider.data_mode == "fixture")
-                            for offer in offers
+                offers = self._search_eligible_offers(query, traveler, city, deadline)
+                if (
+                    not offers
+                    and isinstance(self.flight_provider, DuffelFlightOfferProvider)
+                    and query.origin_city_code
+                    and query.destination_city_code
+                ):
+                    airport_offers: dict[str, FlightOffer] = {}
+                    for origin_code, destination_code in query.airport_pairs:
+                        if (origin_code, destination_code) == (
+                            query.origin_city_code,
+                            query.destination_city_code,
                         ):
-                            raise ValueError("flight provider returned invalid offers")
-                except Exception as error:
-                    raise RecommendationProviderError(
-                        "Flight offer data is temporarily unavailable"
-                    ) from error
-                with stage("constraints", candidate_count=len(offers)) as details:
-                    result = evaluate_traveler_city_offers(
-                        traveler,
-                        city,
-                        query.origin_airport_codes,
-                        trip_request.start_date,
-                        trip_request.end_date,
-                        offers,
-                    )
-                    details["eligible_count"] = len(result.eligible_offers)
-                    details["rejected_count"] = len(result.rejected_offers)
-                for rejection in result.rejected_offers:
-                    logger.info(
-                        "recommendation_offer_rejected",
-                        extra={
-                            "destination_id": rejection.city_id,
-                            "reason_codes": [
-                                reason.value for reason in rejection.reason_codes
-                            ],
-                        },
-                    )
-                eligible.append(result.eligible_offers)
-                if result.city_exclusion:
+                            continue
+                        airport_query = query.model_copy(
+                            update={
+                                "origin_airport_codes": [origin_code],
+                                "destination_airport_codes": [destination_code],
+                                "origin_city_code": None,
+                                "destination_city_code": None,
+                            }
+                        )
+                        for offer in self._search_eligible_offers(
+                            airport_query, traveler, city, deadline
+                        ):
+                            airport_offers.setdefault(offer.offer_id, offer)
+                    offers = list(airport_offers.values())
+                eligible.append(offers)
+                if not offers:
                     exclusions.append(
                         DestinationExclusion(
                             destination_id=city.city_id,
