@@ -16,6 +16,10 @@ from travel_ai.services.deepseek_preference_extraction import (
     DeepSeekPreferenceExtractor,
     DeepSeekSettings,
 )
+from travel_ai.services.planning_session_repository import (
+    InMemoryPlanningSessionRepository,
+    SQLitePlanningSessionRepository,
+)
 from travel_ai.services.session_extraction import (
     SessionExtractionPolicy,
 )
@@ -126,7 +130,7 @@ def start_complete(live_api):
 
 
 def snapshot(service, sid):
-    session = service._sessions[sid]
+    session = service._get_session(sid)
     return (
         session.draft.model_dump(),
         dict(session.issues),
@@ -333,12 +337,14 @@ def test_failed_extraction_can_continue_with_structured_draft(live_api):
 def test_failed_initial_message_leaves_no_orphan_session(live_api):
     client, service, script, _ = live_api
     script["handler"] = lambda request, context: httpx.Response(401)
-    before = set(service._sessions)
+    repository = service.repository
+    assert isinstance(repository, InMemoryPlanningSessionRepository)
+    before = len(repository)
     assert (
         client.post("/trip-sessions", json={"initial_message": "Hello"}).status_code
         == 503
     )
-    assert set(service._sessions) == before
+    assert len(repository) == before
     empty = client.post("/trip-sessions", json={}).json()
     structured = client.put(
         f"/trip-sessions/{empty['session_id']}/draft",
@@ -775,8 +781,12 @@ def test_bare_year_without_pending_question_preserves_reviewed_dates(live_api):
     assert result["recommendations"] == []
 
 
-def test_full_model_reply_is_shown_and_question_is_used_on_the_next_turn(live_api):
-    client, _, script, calls = live_api
+def test_full_model_reply_is_shown_and_question_is_used_on_the_next_turn(
+    live_api, tmp_path
+):
+    client, service, script, calls = live_api
+    database_path = tmp_path / "planning-sessions.sqlite"
+    service.repository = SQLitePlanningSessionRepository(database_path)
     message = "We want to go to the East Coast for four days starting Dec 26."
     question = "A four-day East Coast getaway sounds fun. Did you mean Dec 26, 2099?"
     script["handler"] = lambda request, context: reply(
@@ -797,6 +807,7 @@ def test_full_model_reply_is_shown_and_question_is_used_on_the_next_turn(live_ap
     assert turn["unsupported_requests"] == []
     assert turn["assistant_message"] == question
     assert [item["question"] for item in turn["pending_questions"]] == [question]
+    service.repository = SQLitePlanningSessionRepository(database_path)
     script["handler"] = lambda request, context: reply(
         [op("start_date", "2099-12-26", "Yes")],
         planner_reply={
