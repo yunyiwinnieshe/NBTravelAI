@@ -305,6 +305,8 @@ class DuffelOriginResolver:
 
     def resolve(self, origin: str) -> str:
         """Return a stored ID only after an exact US airport or city/state match."""
+        if origin.strip().casefold() == "sf":
+            origin = "San Francisco, CA"
         airport_match = _AIRPORT_CODE.fullmatch(origin)
         city_match = _CITY_STATE.fullmatch(origin)
         if airport_match:

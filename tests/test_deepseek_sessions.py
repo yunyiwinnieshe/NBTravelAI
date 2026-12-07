@@ -618,23 +618,25 @@ def test_unsupported_origin_does_not_replace_saved_origin(live_api):
     assert "Boston or New York" in result["assistant_message"]
 
 
-def test_missing_year_question_is_preserved_even_with_saved_dates(live_api):
-    client, service, script, _ = live_api
+def test_proposed_date_change_waits_for_confirmation(live_api):
+    client, _, script, _ = live_api
     first = start_complete(live_api)
+    proposed = "Did you mean leaving on October 10, 2099?"
     script["handler"] = lambda request, context: reply(
         issues=[
             {
                 "field_path": "start_date",
-                "reason": "missing",
-                "clarification_question": "What year do you mean?",
+                "reason": "ambiguous",
+                "clarification_question": proposed,
             }
-        ]
+        ],
+        planner_reply={"question_field": "start_date", "text": proposed},
     )
     result = client.post(
         f"/trip-sessions/{first['session_id']}/messages", json={"message": "October 10"}
     ).json()
     assert result["state"] == "collecting"
-    assert result["assistant_message"] == "What year do you mean?"
+    assert result["assistant_message"] == proposed
     assert result["trip_request_draft"] == first["trip_request_draft"]
 
 
