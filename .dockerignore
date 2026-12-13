@@ -3,7 +3,11 @@
 .pytest_cache
 .ruff_cache
 .venv
+node_modules
 __pycache__
 *.pyc
 .env
+.env.*
+instance
+*.sqlite*
 tests

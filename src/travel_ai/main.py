@@ -4,11 +4,12 @@ import logging
 import os
 import sqlite3
 from contextlib import asynccontextmanager
+from ipaddress import ip_address
 from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -32,6 +33,11 @@ from travel_ai.services.deepseek_preference_extraction import (
     DeepSeekResponseError,
 )
 from travel_ai.services.planning_session_repository import PlanningSessionDataError
+from travel_ai.services.provider_limits import (
+    RequestRateLimit,
+    UsageLimitExceeded,
+    read_limit,
+)
 from travel_ai.services.recommendation_service import RecommendationProviderError
 
 logger = logging.getLogger(__name__)
@@ -70,6 +76,43 @@ def create_app() -> FastAPI:
         version="0.1.0",
         description="An explainable service for fair two-traveler destination choices.",
     )
+    request_limit = read_limit("DEMO_REQUESTS_PER_MINUTE")
+    rate_limiter = RequestRateLimit(request_limit) if request_limit else None
+    trust_railway_edge = os.getenv("DEMO_TRUST_RAILWAY_EDGE") == "1"
+
+    async def limit_planning_write(request: Request) -> None:
+        if rate_limiter is None or request.method not in {"POST", "PUT"}:
+            return
+        if trust_railway_edge:
+            # This mode is for a dedicated service reached via Railway's HTTP edge.
+            # The edge replaces X-Real-IP; same-environment services bypass it.
+            values = request.headers.getlist("x-real-ip")
+            try:
+                if len(values) != 1 or "%" in values[0]:
+                    raise ValueError
+                address = ip_address(values[0].strip())
+            except ValueError:
+                raise HTTPException(
+                    status_code=400, detail="Invalid Railway client address"
+                ) from None
+            client = str(getattr(address, "ipv4_mapped", None) or address)
+        else:
+            client = request.client.host if request.client else "unknown"
+        rate_limiter.reserve(client)
+
+    @app.exception_handler(UsageLimitExceeded)
+    async def usage_limit_error(request: Request, error: UsageLimitExceeded):
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(error.retry_after)},
+            content={
+                "detail": {
+                    "code": error.code,
+                    "message": str(error),
+                    "retryable": True,
+                }
+            },
+        )
 
     @app.middleware("http")
     async def trace_request(request: Request, call_next):
@@ -251,8 +294,9 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(health.router)
-    app.include_router(recommendations.router)
-    app.include_router(trip_sessions.router)
+    planning_limits = [Depends(limit_planning_write)]
+    app.include_router(recommendations.router, dependencies=planning_limits)
+    app.include_router(trip_sessions.router, dependencies=planning_limits)
     app.include_router(activities.router)
     app.include_router(observability.router)
 
