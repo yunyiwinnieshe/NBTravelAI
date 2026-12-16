@@ -28,6 +28,7 @@ from travel_ai.schemas.trip import TripPreferences
 from travel_ai.services.ai_tracing import fingerprint, record_call, stage
 from travel_ai.services.fixture_loader import load_destination_fixtures
 from travel_ai.services.preference_extraction import PreferenceExtractor
+from travel_ai.services.provider_limits import ProviderCallBudget
 
 
 class DeepSeekExtractionError(RuntimeError):
@@ -395,6 +396,13 @@ class DeepSeekPreferenceExtractor(PreferenceExtractor):
         today: Callable[[], date] = _pacific_today,
     ) -> None:
         self._settings = settings or DeepSeekSettings.from_environment()
+        self._budget = ProviderCallBudget.from_environment(
+            "DEEPSEEK",
+            # Reserve peak uncached pricing for a full context and output.
+            cost_per_call=(
+                Decimal("0.31") if self._settings.model == "deepseek-flash" else None
+            ),
+        )
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client()
         self._today = today
@@ -471,6 +479,8 @@ class DeepSeekPreferenceExtractor(PreferenceExtractor):
         estimated_cost_usd = None
         reported_version = None
         validation_outcome = "not_run"
+        if self._budget is not None:
+            self._budget.reserve()
         try:
             try:
                 response = self._client.post(

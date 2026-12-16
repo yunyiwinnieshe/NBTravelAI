@@ -58,6 +58,7 @@ from travel_ai.services.flight_offer_selection import (
 )
 from travel_ai.services.live_origin_resolution import OriginResolutionError
 from travel_ai.services.preference_features import calculate_city_preference_features
+from travel_ai.services.provider_limits import UsageLimitExceeded
 
 logger = logging.getLogger(__name__)
 _workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="recommendation")
@@ -301,6 +302,8 @@ class RecommendationService:
                     for offer in offers
                 ):
                     raise ValueError("flight provider returned invalid offers")
+        except UsageLimitExceeded:
+            raise
         except Exception as error:
             raise _flight_search_error(error, city.city_id) from error
         self._check_deadline(deadline)

@@ -1,13 +1,14 @@
 """Authenticated HTTP client for Duffel's flight offer API."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
 import httpx
 
 from travel_ai.schemas.flights import CabinClass
+from travel_ai.services.provider_limits import ProviderCallBudget
 
 
 class DuffelError(RuntimeError):
@@ -46,7 +47,7 @@ class DuffelResponseError(DuffelError):
 class DuffelSettings:
     """Runtime configuration for the Duffel sandbox client."""
 
-    access_token: str
+    access_token: str = field(repr=False)
     base_url: str = "https://api.duffel.com"
     supplier_timeout_ms: int = 10_000
     request_timeout_seconds: float = 15.0
@@ -92,6 +93,7 @@ class DuffelClient:
         http_client: httpx.Client | None = None,
     ) -> None:
         self._settings = settings
+        self._budget = ProviderCallBudget.from_environment("DUFFEL")
         self._owns_http_client = http_client is None
         self._http_client = http_client or httpx.Client(
             base_url=settings.base_url,
@@ -140,6 +142,8 @@ class DuffelClient:
         if radius_metres is not None:
             params["rad"] = str(radius_metres)
 
+        if self._budget is not None:
+            self._budget.reserve()
         try:
             response = self._http_client.get(
                 "/places/suggestions",
@@ -183,6 +187,8 @@ class DuffelClient:
                 "passengers": [{"type": "adult"}],
             }
         }
+        if self._budget is not None:
+            self._budget.reserve()
         try:
             response = self._http_client.post(
                 "/air/offer_requests",

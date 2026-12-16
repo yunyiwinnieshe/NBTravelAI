@@ -98,6 +98,9 @@ python -m pytest
 
 ## Run the browser demo
 
+For the public portfolio demo, see the
+[Railway Free deployment and rollback guide](docs/railway-deployment.md).
+
 Install the dependencies above, then run `./start-demo.command` in a terminal.
 On macOS, run `./save-demo-keys.command` once to save a Duffel **test** token and
 a DeepSeek API key in Keychain. Run it again to replace the saved keys. The
